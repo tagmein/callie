@@ -1,0 +1,17 @@
+[Unit]
+Description=Callie Voice Assistant Hybrid Decision & LLM Daemon
+After=pipewire.service wireplumber.service speech-dispatcher.service callie-ollama.service
+Wants=pipewire.service callie-ollama.service
+
+[Service]
+Type=simple
+WorkingDirectory=@PROJECT_DIR@
+Environment=PYTHONPATH=@PROJECT_DIR@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m callie.daemon
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

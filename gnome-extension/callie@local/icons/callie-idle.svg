@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="callieIdleRing" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+  </defs>
+  <!-- Calm resonant 'C' arc (Sleep: listening for 'Callie') -->
+  <path d="M 45.5 17.5 A 19.5 19.5 0 1 0 45.5 46.5" fill="none" stroke="url(#callieIdleRing)" stroke-width="6.0" stroke-linecap="round"/>
+  <!-- Quiet center dot & subtle single resting wave -->
+  <circle cx="32" cy="32" r="4.0" fill="#7dd3fc" fill-opacity="0.88"/>
+  <path d="M 41.5 26.0 A 9.5 9.5 0 0 1 41.5 38.0" fill="none" stroke="#94a3b8" stroke-width="2.8" stroke-linecap="round" stroke-opacity="0.75"/>
+</svg>

@@ -1,0 +1,11 @@
+# Core runtime dependencies for Callie.
+# On Linux desktops, also install system GTK 4 + Libadwaita + PyGObject
+# (e.g., python3-gobject, gtk4, libadwaita) and PipeWire utilities, plus
+# optional python3-speechd / speech-dispatcher for fallback TTS.
+httpx>=0.25
+numpy>=1.24
+onnxruntime>=1.16
+piper-tts>=1.2
+psutil>=5.9
+pywhispercpp>=1.2
+rapidfuzz>=3.0

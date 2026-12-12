@@ -1,0 +1,767 @@
+"""Built-in desktop, home-assistant, and voice-setting commands for Callie."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+import psutil
+
+from .config import ConfigManager
+from .registry import RegistryStore, validate_safe_shell
+from .voices import get_voice_entry, list_voices_with_status, resolve_voice_hint
+
+
+@dataclass(slots=True)
+class CommandContext:
+    config: ConfigManager
+    registry: RegistryStore
+    memories: Any = None
+    call_state_setter: Callable[[str, str], Awaitable[None]] | None = None
+    notify_callback: Callable[[str, str], Awaitable[None]] | None = None
+    open_ui_callback: Callable[[str], None] | None = None
+    timer_manager: "TimerManager | None" = None
+    llm_runner: Callable[[str], Awaitable[str]] | None = None
+    dry_run: bool = False
+
+
+@dataclass(slots=True)
+class CommandResult:
+    ok: bool
+    spoken_text: str
+    display_text: str | None = None
+    earcon: str | None = None
+    state_transition: str | None = None
+    config_changed: bool = False
+    registry_changed: bool = False
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class TimerManager:
+    """Async countdown timers with chime + spoken completion."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, tuple[float, asyncio.Task]] = {}
+
+    def start_timer(
+        self,
+        seconds: int,
+        label: str,
+        on_fire: Callable[[str], Awaitable[None]],
+    ) -> str:
+        seconds = max(1, min(86400, int(seconds)))
+        name = (label or "timer").strip()
+        key = name.lower()
+        existing = self._tasks.pop(key, None)
+        if existing:
+            existing[1].cancel()
+
+        due_ts = time.time() + seconds
+
+        async def _runner() -> None:
+            try:
+                await asyncio.sleep(seconds)
+                self._tasks.pop(key, None)
+                await on_fire(name)
+            except asyncio.CancelledError:
+                return
+
+        task = asyncio.create_task(_runner(), name=f"callie-timer-{key}")
+        self._tasks[key] = (due_ts, task)
+        return name
+
+    def cancel_all(self) -> int:
+        count = len(self._tasks)
+        for _due, task in self._tasks.values():
+            task.cancel()
+        self._tasks.clear()
+        return count
+
+    def active_count(self) -> int:
+        return len(self._tasks)
+
+
+BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
+    "system.get_time": {
+        "id": "system.get_time",
+        "name": "Get Current Time",
+        "description": "Tell the current local clock time.",
+        "args_schema": {},
+        "examples": ["what's the time", "what time is it", "tell me the time"],
+    },
+    "system.get_date": {
+        "id": "system.get_date",
+        "name": "Get Current Date",
+        "description": "Tell today's day of week and calendar date.",
+        "args_schema": {},
+        "examples": ["what's the date", "what day is it today"],
+    },
+    "system.status": {
+        "id": "system.status",
+        "name": "System Hardware Status",
+        "description": "Report CPU usage, RAM usage, free disk space, and battery.",
+        "args_schema": {},
+        "examples": ["system status", "how much memory am I using"],
+    },
+    "audio.set_volume": {
+        "id": "audio.set_volume",
+        "name": "Set System Volume",
+        "description": "Set default PipeWire sink volume percentage (0-100).",
+        "args_schema": {"level": "integer 0..100"},
+        "examples": ["set volume to 40 percent"],
+    },
+    "audio.adjust_volume": {
+        "id": "audio.adjust_volume",
+        "name": "Adjust System Volume",
+        "description": "Raise or lower volume by a relative percentage delta.",
+        "args_schema": {"delta": "integer (-100..100)"},
+        "examples": ["turn volume up", "volume down by 15"],
+    },
+    "audio.mute": {
+        "id": "audio.mute",
+        "name": "Mute / Unmute Audio",
+        "description": "Mute, unmute, or toggle default audio output.",
+        "args_schema": {"state": "'mute' | 'unmute' | 'toggle'"},
+        "examples": ["mute audio", "unmute volume"],
+    },
+    "media.control": {
+        "id": "media.control",
+        "name": "Media Playback Control",
+        "description": "Play, pause, skip next, or go previous via MPRIS.",
+        "args_schema": {"action": "'play_pause' | 'play' | 'pause' | 'next' | 'previous'"},
+        "examples": ["pause music", "next track"],
+    },
+    "timer.set": {
+        "id": "timer.set",
+        "name": "Set Countdown Timer",
+        "description": "Start a voice countdown timer.",
+        "args_schema": {"seconds": "integer", "label": "optional string"},
+        "examples": ["set a timer for 5 minutes"],
+    },
+    "timer.cancel": {
+        "id": "timer.cancel",
+        "name": "Cancel Timers",
+        "description": "Cancel all active countdown timers.",
+        "args_schema": {},
+        "examples": ["cancel all timers"],
+    },
+    "desktop.open_app": {
+        "id": "desktop.open_app",
+        "name": "Open Desktop App",
+        "description": "Launch a desktop application (terminal, browser, files, calculator, settings).",
+        "args_schema": {"app": "string app name"},
+        "examples": ["open terminal", "launch files", "open calculator"],
+    },
+    "desktop.lock_screen": {
+        "id": "desktop.lock_screen",
+        "name": "Lock Screen",
+        "description": "Lock the GNOME desktop session.",
+        "args_schema": {},
+        "examples": ["lock the screen"],
+    },
+    "settings.get": {
+        "id": "settings.get",
+        "name": "Read Callie Settings",
+        "description": "Report current active model, voice, sleep timeout, direct pointers setting, space-to-send mode, earcons, and speech speed/volume.",
+        "args_schema": {},
+        "examples": ["what are my settings", "which model am I using", "which voice are you using"],
+    },
+    "settings.update": {
+        "id": "settings.update",
+        "name": "Update Callie Settings",
+        "description": (
+            "Change Callie settings by voice: active_model_id/model_hint, "
+            "tts_voice_id (voice name/accent/gender), tts_speed (0.5..2.0 or 'faster'|'slower'|'normal'), "
+            "tts_volume (0..150 or 'louder'|'quieter'), tts_noise_scale (0.0..1.0 expressiveness), "
+            "tts_noise_w (0.0..1.0 cadence), tts_sentence_silence (0.0..1.5 seconds), "
+            "sleep_timeout_sec (5..600), direct_pointers_in_sleep (bool), space_to_send (bool), "
+            "earcons_enabled (bool), open_ui ('transcript'|'memories'|'models'|'commands'|'voices'|'stt')."
+        ),
+        "args_schema": {
+            "key": (
+                "'active_model_id'|'tts_voice_id'|'tts_speed'|'tts_volume'|'tts_noise_scale'|"
+                "'tts_noise_w'|'tts_sentence_silence'|'sleep_timeout_sec'|'direct_pointers_in_sleep'|"
+                "'space_to_send'|'earcons_enabled'|'tts_rate'|'open_ui'"
+            ),
+            "value": "string | number | boolean",
+        },
+        "examples": [
+            "switch to level 1",
+            "switch voice to Ryan",
+            "use British voice",
+            "set voice volume to 85 percent",
+            "speak more expressively",
+            "set sleep timeout to 45 seconds",
+            "enable direct pointers in sleep mode",
+            "enable press space to send",
+            "disable space to send",
+            "disable audio feedback",
+            "speak faster",
+            "open live transcript",
+            "open voice settings",
+        ],
+    },
+    "callie.list_voices": {
+        "id": "callie.list_voices",
+        "name": "List Available Voices",
+        "description": "List installed neural TTS voices and the currently active voice.",
+        "args_schema": {},
+        "examples": ["list voices", "what voices are available"],
+    },
+    "callie.list_commands": {
+        "id": "callie.list_commands",
+        "name": "List Commands",
+        "description": "Summarize built-in and user-created commands in the registry.",
+        "args_schema": {},
+        "examples": ["list my commands", "what commands do I have"],
+    },
+    "callie.list_pointers": {
+        "id": "callie.list_pointers",
+        "name": "List Voice Pointers",
+        "description": "List all active user trigger pointers.",
+        "args_schema": {},
+        "examples": ["list my pointers", "what triggers are set"],
+    },
+    "callie.sleep": {
+        "id": "callie.sleep",
+        "name": "Go to Sleep",
+        "description": "Transition Callie from Connected to Sleep (listening only for wake word).",
+        "args_schema": {},
+        "examples": ["go to sleep", "sleep now", "end call"],
+    },
+    "callie.disconnect": {
+        "id": "callie.disconnect",
+        "name": "Disconnect Microphone",
+        "description": "Transition Callie to Disconnected (stop listening completely).",
+        "args_schema": {},
+        "examples": ["disconnect", "stop listening"],
+    },
+}
+
+
+def format_duration(seconds: int) -> str:
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if h:
+        parts.append(f"{h} hour" + ("s" if h != 1 else ""))
+    if m:
+        parts.append(f"{m} minute" + ("s" if m != 1 else ""))
+    if s or not parts:
+        parts.append(f"{s} second" + ("s" if s != 1 else ""))
+    return " and ".join(parts)
+
+
+async def execute_builtin_command(
+    command_id: str,
+    args: dict[str, Any] | None,
+    ctx: CommandContext,
+) -> CommandResult:
+    args = args or {}
+
+    if command_id == "system.get_time":
+        now = dt.datetime.now()
+        hour = now.strftime("%I").lstrip("0") or "12"
+        spoken = f"It's {hour}:{now.strftime('%M %p')}."
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "system.get_date":
+        now = dt.datetime.now()
+        spoken = f"Today is {now.strftime('%A, %B')} {now.day}, {now.year}."
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "system.status":
+        cpu = psutil.cpu_percent(interval=0.1)
+        mem = psutil.virtual_memory()
+        disk = psutil.disk_usage(os.path.expanduser("~"))
+        used_gb = mem.used / (1024 ** 3)
+        total_gb = mem.total / (1024 ** 3)
+        free_disk_gb = disk.free / (1024 ** 3)
+        batt = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
+        batt_str = ""
+        if batt is not None:
+            plug = "plugged in" if batt.power_plugged else "on battery"
+            batt_str = f" Battery is at {int(round(batt.percent))} percent and {plug}."
+        spoken = (
+            f"CPU is at {cpu:.0f} percent. "
+            f"Memory usage is {used_gb:.1f} of {total_gb:.0f} gigabytes. "
+            f"Home disk has {free_disk_gb:.0f} gigabytes free.{batt_str}"
+        )
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "audio.set_volume":
+        try:
+            level = max(0, min(100, int(round(float(args.get("level", 50))))))
+        except (TypeError, ValueError):
+            level = 50
+        spoken = f"Volume set to {level} percent."
+        if ctx.dry_run:
+            return CommandResult(True, spoken, spoken)
+        if shutil.which("wpctl"):
+            await asyncio.to_thread(
+                subprocess.run,
+                ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{level / 100.0:.2f}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return CommandResult(True, spoken, spoken)
+        return CommandResult(False, "PipeWire wpctl is not available.")
+
+    if command_id == "audio.adjust_volume":
+        try:
+            delta = int(round(float(args.get("delta", 10))))
+        except (TypeError, ValueError):
+            delta = 10
+        sign = "+" if delta >= 0 else "-"
+        pct = abs(delta)
+        direction = "up" if delta >= 0 else "down"
+        spoken = f"Turned volume {direction} by {pct} percent."
+        if ctx.dry_run:
+            return CommandResult(True, spoken, spoken)
+        if shutil.which("wpctl"):
+            await asyncio.to_thread(
+                subprocess.run,
+                ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%{sign}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return CommandResult(True, spoken, spoken)
+        return CommandResult(False, "PipeWire wpctl is not available.")
+
+    if command_id == "audio.mute":
+        state = str(args.get("state", "toggle")).lower()
+        val = "1" if state == "mute" else ("0" if state == "unmute" else "toggle")
+        msg = "Audio muted." if state == "mute" else ("Audio unmuted." if state == "unmute" else "Toggled audio mute.")
+        if ctx.dry_run:
+            return CommandResult(True, msg, msg)
+        if shutil.which("wpctl"):
+            await asyncio.to_thread(
+                subprocess.run,
+                ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", val],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return CommandResult(True, msg, msg)
+        return CommandResult(False, "PipeWire wpctl is not available.")
+
+    if command_id == "media.control":
+        action = str(args.get("action", "play_pause")).lower()
+        spoken = f"Media {action.replace('_', ' ')}."
+        if ctx.dry_run:
+            return CommandResult(True, spoken, spoken)
+        mpris_map = {
+            "play_pause": "PlayPause",
+            "play": "Play",
+            "pause": "Pause",
+            "next": "Next",
+            "previous": "Previous",
+        }
+        method = mpris_map.get(action, "PlayPause")
+        if shutil.which("playerctl"):
+            p_cmd = ["playerctl", action.replace("_", "-")]
+            await asyncio.to_thread(
+                subprocess.run,
+                p_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            # Find any active MPRIS player on session bus via gdbus
+            bus_out = await asyncio.to_thread(
+                subprocess.run,
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", "org.freedesktop.DBus",
+                    "--object-path", "/org/freedesktop/DBus",
+                    "--method", "org.freedesktop.DBus.ListNames",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            players = re.findall(r"org\.mpris\.MediaPlayer2\.[A-Za-z0-9_.-]+", bus_out.stdout or "")
+            if not players:
+                return CommandResult(False, "No active media player found.")
+            await asyncio.to_thread(
+                subprocess.run,
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", players[0],
+                    "--object-path", "/org/mpris/MediaPlayer2",
+                    "--method", f"org.mpris.MediaPlayer2.Player.{method}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "timer.set":
+        try:
+            seconds = max(1, int(round(float(args.get("seconds", 60)))))
+        except (TypeError, ValueError):
+            seconds = 60
+        label = str(args.get("label", "timer")).strip() or "timer"
+        if ctx.timer_manager is None:
+            return CommandResult(False, "Timer service unavailable.")
+
+        async def _on_fire(lbl: str) -> None:
+            if ctx.notify_callback:
+                await ctx.notify_callback("timer", f"Your {lbl} timer is up.")
+
+        ctx.timer_manager.start_timer(seconds, label, _on_fire)
+        spoken = f"Timer set for {format_duration(seconds)}."
+        return CommandResult(True, spoken, spoken, earcon="learned")
+
+    if command_id == "timer.cancel":
+        if ctx.timer_manager is None:
+            return CommandResult(False, "Timer service unavailable.")
+        count = ctx.timer_manager.cancel_all()
+        spoken = f"Cancelled {count} timer" + ("s." if count != 1 else ".")
+        return CommandResult(True, spoken, spoken, earcon="sleep")
+
+    if command_id == "desktop.open_app":
+        app = str(args.get("app", "")).strip().lower()
+        app_map = {
+            "terminal": ["ptyxis", "gnome-terminal", "kgx"],
+            "files": ["nautilus"],
+            "file manager": ["nautilus"],
+            "browser": ["firefox", "google-chrome", "chromium"],
+            "web browser": ["firefox", "google-chrome", "chromium"],
+            "firefox": ["firefox"],
+            "calculator": ["gnome-calculator"],
+            "settings": ["gnome-control-center"],
+            "text editor": ["gnome-text-editor"],
+            "editor": ["gnome-text-editor"],
+            "system monitor": ["gnome-system-monitor"],
+        }
+        if ctx.dry_run:
+            if app and (app in app_map or shutil.which(app)):
+                spoken = f"Opening {app}."
+                return CommandResult(True, spoken, spoken)
+            return CommandResult(False, f"I couldn't find an application named {app}.")
+        candidates = app_map.get(app, [app] if app else [])
+        for bin_name in candidates:
+            if bin_name and shutil.which(bin_name):
+                subprocess.Popen(
+                    [bin_name],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                spoken = f"Opening {app or bin_name}."
+                return CommandResult(True, spoken, spoken)
+        return CommandResult(False, f"I couldn't find an application named {app}.")
+
+    if command_id == "desktop.lock_screen":
+        if ctx.dry_run:
+            return CommandResult(True, "Locking your screen.", "Locking screen.")
+        subprocess.Popen(
+            [
+                "gdbus", "call", "--session",
+                "--dest", "org.gnome.ScreenSaver",
+                "--object-path", "/org/gnome/ScreenSaver",
+                "--method", "org.gnome.ScreenSaver.Lock",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return CommandResult(True, "Locking your screen.", "Locking screen.")
+
+    if command_id == "settings.get":
+        cfg = ctx.config.get()
+        active = ctx.config.get_active_model()
+        v_entry = get_voice_entry(str(cfg.get("tts_voice_id", "")))
+        v_name = v_entry["name"] if v_entry else cfg.get("tts_voice_id", "default")
+        direct = "enabled" if cfg.get("direct_pointers_in_sleep") else "disabled"
+        space_send = "enabled" if cfg.get("space_to_send") else "disabled"
+        earcons = "enabled" if cfg.get("earcons_enabled", True) else "disabled"
+        spoken = (
+            f"Active model is {active.get('label', active.get('model_name'))}. "
+            f"Active voice is {v_name} at {cfg.get('tts_speed', 1.0):.2f}x speed and {cfg.get('tts_volume', 90)} percent volume. "
+            f"Sleep timeout is {cfg.get('sleep_timeout_sec', 30)} seconds. "
+            f"Direct pointers in sleep mode are {direct}. "
+            f"Press space to send is {space_send}. "
+            f"Audio feedback chimes are {earcons}."
+        )
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "settings.update":
+        key = str(args.get("key", "")).strip()
+        val = args.get("value")
+
+        if key in ("active_model_id", "model", "model_hint"):
+            m = ctx.config.set_active_model(str(val or ""))
+            if not m:
+                return CommandResult(False, f"I couldn't find a configured model matching {val}.")
+            label = m.get("label") or m.get("model_name")
+            spoken = f"Switched active model to {label}."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key in ("tts_voice_id", "voice", "voice_id"):
+            v = resolve_voice_hint(str(val or ""), installed_only=True)
+            if not v:
+                return CommandResult(False, f"I couldn't find an installed voice matching {val}.")
+            ctx.config.update({"tts_voice_id": v["id"]})
+            spoken = f"Switched voice to {v['name']}."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "tts_speed":
+            cur_speed = float(ctx.config.get_value("tts_speed", 1.0))
+            sval = str(val or "").strip().lower()
+            if sval == "faster":
+                new_speed = min(2.0, round(cur_speed + 0.15, 2))
+            elif sval == "slower":
+                new_speed = max(0.5, round(cur_speed - 0.15, 2))
+            elif sval == "normal":
+                new_speed = 1.0
+            else:
+                num = float(val)
+                if num > 5.0:
+                    num = num / 100.0
+                new_speed = max(0.5, min(2.0, round(num, 2)))
+            ctx.config.update({"tts_speed": new_speed})
+            spoken = f"Voice speed set to {new_speed:.2f} times."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "tts_volume":
+            cur_vol = int(ctx.config.get_value("tts_volume", 90))
+            sval = str(val or "").strip().lower()
+            if sval == "louder":
+                new_vol = min(150, cur_vol + 15)
+            elif sval == "quieter":
+                new_vol = max(10, cur_vol - 15)
+            else:
+                new_vol = max(0, min(150, int(round(float(val)))))
+            ctx.config.update({"tts_volume": new_vol})
+            spoken = f"Voice volume set to {new_vol} percent."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "tts_noise_scale":
+            sval = str(val or "").strip().lower()
+            if sval == "more":
+                new_ns = 0.85
+            elif sval == "less":
+                new_ns = 0.42
+            elif sval == "normal":
+                new_ns = 0.667
+            else:
+                num = float(val)
+                if num > 1.5:
+                    num = num / 100.0
+                new_ns = max(0.0, min(1.0, round(num, 3)))
+            ctx.config.update({"tts_noise_scale": new_ns})
+            spoken = f"Voice expressiveness set to {int(round(new_ns * 100))} percent."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "tts_noise_w":
+            num = float(val)
+            if num > 1.5:
+                num = num / 100.0
+            new_nw = max(0.0, min(1.0, round(num, 3)))
+            ctx.config.update({"tts_noise_w": new_nw})
+            spoken = f"Voice cadence naturalness set to {int(round(new_nw * 100))} percent."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "tts_sentence_silence":
+            sec = max(0.0, min(1.5, round(float(val), 2)))
+            ctx.config.update({"tts_sentence_silence": sec})
+            spoken = f"Sentence pause set to {sec:.2f} seconds."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "sleep_timeout_sec":
+            sec = max(5, min(600, int(val)))
+            ctx.config.update({"sleep_timeout_sec": sec})
+            spoken = f"Sleep inactivity timeout set to {sec} seconds."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "direct_pointers_in_sleep":
+            flag = bool(val)
+            ctx.config.update({"direct_pointers_in_sleep": flag})
+            state_txt = "enabled" if flag else "disabled"
+            spoken = f"Direct pointers in sleep mode {state_txt}."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "space_to_send":
+            if isinstance(val, str):
+                sval = val.strip().lower()
+                if sval in ("false", "0", "no", "off", "disable", "disabled"):
+                    flag = False
+                elif sval in ("true", "1", "yes", "on", "enable", "enabled"):
+                    flag = True
+                else:
+                    flag = bool(val)
+            else:
+                flag = bool(val)
+            ctx.config.update({"space_to_send": flag})
+            state_txt = "enabled" if flag else "disabled"
+            spoken = f"Press space to send mode {state_txt}."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "earcons_enabled":
+            flag = bool(val)
+            ctx.config.update({"earcons_enabled": flag})
+            state_txt = "enabled" if flag else "disabled"
+            spoken = f"Audio feedback chimes {state_txt}."
+            return CommandResult(True, spoken, spoken, earcon="learned" if flag else None, config_changed=True)
+
+        if key == "tts_rate":
+            current_rate = int(ctx.config.get_value("tts_rate", 0))
+            if str(val) == "faster":
+                new_rate = min(100, current_rate + 15)
+            elif str(val) == "slower":
+                new_rate = max(-100, current_rate - 15)
+            elif str(val) == "normal":
+                new_rate = 0
+            else:
+                new_rate = max(-100, min(100, int(val)))
+            ctx.config.update({"tts_rate": new_rate})
+            spoken = f"Speech rate set to {new_rate}."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "open_ui":
+            view = str(val or "transcript")
+            if ctx.open_ui_callback:
+                ctx.open_ui_callback(view)
+                return CommandResult(True, f"Opening {view} window.", f"Opened {view} window.")
+            return CommandResult(False, "UI launcher unavailable.")
+
+        return CommandResult(False, f"Unknown setting {key}.")
+
+    if command_id == "callie.list_voices":
+        installed = [v for v in list_voices_with_status() if v.get("installed")]
+        active_id = str(ctx.config.get_value("tts_voice_id", ""))
+        names = [v["name"] for v in installed]
+        cur = next((v["name"] for v in installed if v["id"] == active_id), active_id)
+        spoken = f"Current voice is {cur}. Installed voices are: {', '.join(names)}."
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "callie.list_commands":
+        user_cmds = ctx.registry.list_user_commands()
+        builtin_names = [v["name"] for v in BUILTIN_COMMANDS.values()]
+        if user_cmds:
+            custom_names = ", ".join(c["name"] for c in user_cmds)
+            spoken = (
+                f"You have {len(user_cmds)} custom command"
+                + ("s" if len(user_cmds) != 1 else "")
+                + f": {custom_names}. Plus {len(builtin_names)} built-in commands like time, status, timers, volume, and settings."
+            )
+        else:
+            spoken = (
+                f"You have {len(builtin_names)} built-in commands including time, date, system status, "
+                f"volume, media, timers, and voice settings, and no custom commands yet."
+            )
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "callie.list_pointers":
+        ptrs = ctx.registry.list_pointers()
+        if not ptrs:
+            return CommandResult(True, "You don't have any voice pointers set right now.")
+        desc = "; ".join(f"{p['trigger']} maps to {p['instruction']}" for p in ptrs)
+        spoken = f"You have {len(ptrs)} voice pointer" + ("s" if len(ptrs) != 1 else "") + f": {desc}."
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "callie.sleep":
+        return CommandResult(
+            True,
+            "Going to sleep. Say Callie when you need me.",
+            "Transitioning to Sleep.",
+            earcon="sleep",
+            state_transition="sleep",
+        )
+
+    if command_id == "callie.disconnect":
+        return CommandResult(
+            True,
+            "Disconnecting microphone.",
+            "Disconnected.",
+            earcon="sleep",
+            state_transition="disconnected",
+        )
+
+    return CommandResult(False, f"Unknown built-in command {command_id}.")
+
+
+async def execute_user_command(cmd: dict[str, Any], user_text: str, ctx: CommandContext) -> CommandResult:
+    """Execute a dynamic user-created command from CommandRegistry."""
+    kind = cmd.get("kind", "prompt_skill")
+    ctx.registry.record_user_command_use(cmd["id"])
+
+    if kind == "composite":
+        outputs: list[str] = []
+        last_earcon: str | None = None
+        state_transition: str | None = None
+        config_changed = False
+        for step in cmd.get("steps", []):
+            cid = step.get("command_id", "")
+            cargs = step.get("args") or {}
+            if cid in BUILTIN_COMMANDS:
+                res = await execute_builtin_command(cid, cargs, ctx)
+            else:
+                nested = ctx.registry.get_user_command(cid)
+                if nested and nested["id"] != cmd["id"]:
+                    res = await execute_user_command(nested, user_text, ctx)
+                else:
+                    continue
+            if res.spoken_text:
+                outputs.append(res.spoken_text)
+            if res.earcon:
+                last_earcon = res.earcon
+            if res.state_transition:
+                state_transition = res.state_transition
+            config_changed = config_changed or res.config_changed
+        combined = " ".join(outputs) if outputs else f"Ran {cmd['name']}."
+        return CommandResult(
+            True,
+            combined,
+            combined,
+            earcon=last_earcon,
+            state_transition=state_transition,
+            config_changed=config_changed,
+        )
+
+    if kind == "shell_safe":
+        tpl = str(cmd.get("shell_template", ""))
+        ok, err = validate_safe_shell(tpl)
+        if not ok:
+            return CommandResult(False, f"Blocked unsafe command: {err}")
+        if ctx.dry_run:
+            msg = f"Dry-run {cmd['name']}."
+            return CommandResult(True, msg, msg)
+        parts = shlex.split(tpl)
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            parts,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        out = (proc.stdout or "").strip()
+        if out:
+            first_lines = " ".join(out.splitlines()[:3])
+            return CommandResult(True, first_lines, out)
+        if proc.returncode == 0:
+            return CommandResult(True, f"Ran {cmd['name']}.", f"Ran {cmd['name']}.")
+        return CommandResult(False, f"{cmd['name']} exited with code {proc.returncode}.")
+
+    # prompt_skill
+    if ctx.llm_runner is None:
+        return CommandResult(False, "LLM runner is not configured for prompt commands.")
+    prompt = str(cmd.get("prompt_template", "")).replace("{input}", user_text).replace("{time}", dt.datetime.now().strftime("%I:%M %p"))
+    reply = await ctx.llm_runner(prompt)
+    return CommandResult(True, reply, reply)

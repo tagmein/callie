@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="callieActiveRing" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="callieActiveCore" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <!-- Subtle outer halo indicating active call -->
+  <circle cx="32" cy="32" r="28" fill="none" stroke="#10b981" stroke-width="2.2" stroke-opacity="0.45"/>
+  <!-- Stylized resonant 'C' arc -->
+  <path d="M 45.5 17.5 A 19.5 19.5 0 1 0 45.5 46.5" fill="none" stroke="url(#callieActiveRing)" stroke-width="6.5" stroke-linecap="round"/>
+  <!-- Active acoustic core dot & twin resonant soundwaves -->
+  <circle cx="32" cy="32" r="4.8" fill="url(#callieActiveCore)"/>
+  <path d="M 41.5 24.5 A 11.5 11.5 0 0 1 41.5 39.5" fill="none" stroke="#34d399" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M 48.0 19.5 A 17.5 17.5 0 0 1 48.0 44.5" fill="none" stroke="#fbbf24" stroke-width="3.0" stroke-linecap="round"/>
+</svg>

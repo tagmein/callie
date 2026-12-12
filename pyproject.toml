@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "callie"
+version = "0.1.0"
+description = "Local-first hybrid decision-tree and LLM desktop voice assistant for Linux and GNOME"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "TagMeIn" }]
+keywords = ["voice-assistant", "linux", "gnome", "whisper", "piper-tts", "ollama", "pipewire"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications :: GTK",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+dependencies = [
+    "httpx>=0.25",
+    "numpy>=1.24",
+    "onnxruntime>=1.16",
+    "piper-tts>=1.2",
+    "psutil>=5.9",
+    "pywhispercpp>=1.2",
+    "rapidfuzz>=3.0",
+]
+
+[project.optional-dependencies]
+desktop = ["PyGObject>=3.46"]
+
+[project.scripts]
+callied = "callie.daemon:main"
+callie-ui = "callie.ui.app:main"
+
+[project.urls]
+Repository = "https://github.com/tagmein/callie"
+
+[tool.setuptools.packages.find]
+include = ["callie*"]

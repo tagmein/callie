@@ -1,0 +1,37 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments & local env secrets
+.venv/
+venv/
+.env
+.env.*
+
+# Model weights, voice recordings, sockets & local state/reports
+*.onnx
+*.onnx.json
+*.bin
+*.wav
+*.sock
+*.tmp
+*.shell-extension.zip
+config.json
+registry.json
+memories.json
+benchmarks.json
+*benchmark_report*.json
+eval_report*.json
+
+# Editors & OS files
+.vscode/
+.idea/
+*~
+.DS_Store

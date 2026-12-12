@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Muted disconnected 'C' arc -->
+  <path d="M 45.5 17.5 A 19.5 19.5 0 1 0 45.5 46.5" fill="none" stroke="#9ca3af" stroke-opacity="0.48" stroke-width="5.8" stroke-linecap="round"/>
+  <circle cx="32" cy="32" r="3.6" fill="#9ca3af" fill-opacity="0.40"/>
+  <!-- Diagonal muted slash -->
+  <line x1="16" y1="48" x2="48" y2="16" stroke="#d1d5db" stroke-opacity="0.75" stroke-width="4.2" stroke-linecap="round"/>
+</svg>
