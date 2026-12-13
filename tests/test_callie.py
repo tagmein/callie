@@ -36,6 +36,7 @@ from callie.config import ConfigManager
 from callie.ollama_binary import resolve_ollama_binary, version_supports_qwen35
 from callie.daemon import CallieDaemon
 from callie.decision_tree import evaluate_decision_tree, parse_spoken_duration_seconds, resolve_builtin_command
+from callie.desk import DeskStore, reply_claims_task_change
 from callie.llm_client import LLMClient, _extract_tool_calls, _parse_tool_arguments, _strip_tool_messages, strip_thinking
 from callie.memory import MEMORY_TOOL_NAMES, MemoryStore, execute_memory_tool
 from callie.registry import RegistryStore
@@ -434,6 +435,21 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         r_think_off = await self.daemon.process_utterance("disable thinking", bypass_wake=True, speak=False)
         self.assertTrue(r_think_off["ok"])
         self.assertFalse(self.cfg_mgr.get_value("thinking_enabled"))
+
+        self.assertIsNone(evaluate_decision_tree("be helpful with the dishes", self.reg_store))
+        r_helpful = await self.daemon.process_utterance("switch to helpful mode", bypass_wake=True, speak=False)
+        self.assertTrue(r_helpful["ok"])
+        self.assertEqual(r_helpful["tier"], "tree")
+        self.assertEqual(self.cfg_mgr.get_value("companion_mode"), "helpful")
+        self.assertIn("Helpful mode", r_helpful["spoken_text"])
+        helpful_prompt = self.daemon.router._build_voice_system_prompt("hello")
+        self.assertIn("do not agree with a false claim", helpful_prompt)
+        self.assertIn("say so once and stop", helpful_prompt)
+        r_settings = await self.daemon.process_utterance("what mode are you in", bypass_wake=True, speak=False)
+        self.assertIn("helpful", r_settings["spoken_text"].lower())
+        r_companion = await self.daemon.process_utterance("switch to companion mode", bypass_wake=True, speak=False)
+        self.assertEqual(self.cfg_mgr.get_value("companion_mode"), "companion")
+        self.assertIn("Companion mode", r_companion["spoken_text"])
 
         models = self.cfg_mgr.get()["models"]
         for model in models:
@@ -1076,7 +1092,10 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replied["spoken_text"], "Hello from Callie.")
         self.assertTrue(seen)
         self.assertTrue(any(item.get("pending") and item.get("role") == "output" for item in seen[0]))
-        outputs = [item for item in self.daemon._transcript_history if item.get("role") == "output"]
+        outputs = [
+            item for item in self.daemon._transcript_history
+            if item.get("role") == "output" and item.get("meta") != "Opening"
+        ]
         self.assertEqual(len(outputs), 1)
         self.assertFalse(outputs[0].get("pending"))
         self.assertEqual(outputs[0]["text"], "Hello from Callie.")
@@ -2353,6 +2372,24 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("742 Evergreen Terrace", small_prompt)
             self.assertIn("of 23 saved memories", small_prompt)
 
+            cfg.update({"companion_mode": "helpful"})
+            cfg.set_active_model("ollama:qwen3:4b-instruct")
+            full_helpful = router._build_voice_system_prompt("Kaylee, what's up?")
+            self.assertIn("Collie", full_helpful)
+            self.assertIn("do not agree with a false claim", full_helpful)
+            self.assertIn("say so once and stop", full_helpful)
+            self.assertNotIn("NEVER correct, question, comment on, or debate", full_helpful)
+            self.assertNotIn("thoughtful desk companion", full_helpful)
+            cfg.set_active_model("ollama:qwen3.5:4b")
+            compact_helpful = router._build_voice_system_prompt("Tell me a joke")
+            self.assertLess(len(compact_helpful), 1200)
+            self.assertIn("helpful mode", compact_helpful)
+            self.assertIn("do not agree with a false claim", compact_helpful)
+            self.assertNotIn("warm local voice companion", compact_helpful)
+            cfg.update({"companion_mode": "companion"})
+            companion_again = router._build_voice_system_prompt("Kaylee, what's up?")
+            self.assertIn("warm local voice companion", companion_again)
+
     # 20. Resilient tool extraction, argument aliases, and non-tool 400 history sanitization
     def test_resilient_tool_extraction_aliases_and_strip_tool_messages(self) -> None:
         # Fenced JSON block
@@ -2832,6 +2869,208 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
             ),
             0.1,
         )
+
+    async def test_profile_name_and_task_list(self) -> None:
+        await self.daemon.set_call_state("connected")
+        opening = [item for item in self.daemon._transcript_history if item.get("meta") == "Opening"]
+        self.assertEqual(len(opening), 1)
+        self.assertIn("What should I call you?", opening[0]["text"])
+        self.assertNotIn("Nothing is on the list", opening[0]["text"])
+
+        async def fake_route(text: str, allow_pointer_lookup: bool = True) -> RouteResult:
+            del text, allow_pointer_lookup
+            return RouteResult("Hello from the model.", "Hello from the model.", "decision+llm", "LLM", 1.0)
+
+        real_route = self.daemon.router.route
+        self.daemon.router.route = fake_route  # type: ignore[method-assign]
+        hello = await self.daemon.process_utterance("hello", bypass_wake=True, speak=False)
+        self.assertEqual(hello["spoken_text"], "Hello from the model.")
+        self.assertEqual(self.daemon.desk.user_name(), "")
+        self.daemon.router.route = real_route  # type: ignore[method-assign]
+
+        named = await self.daemon.process_utterance("Nate", bypass_wake=True, speak=False)
+        self.assertEqual(named["tier"], "profile")
+        self.assertEqual(self.daemon.desk.user_name(), "Nate")
+        self.assertIn("I'll call you Nate.", named["spoken_text"])
+        self.assertIn("Nothing is on the list.", named["spoken_text"])
+
+        added = await self.daemon.process_utterance("remind me to buy milk", bypass_wake=True, speak=False)
+        self.assertIn("Added for you: Buy milk.", added["spoken_text"])
+        self.assertEqual(self.daemon.desk.list_tasks()[0]["assignee"], "user")
+
+        agent = await self.daemon.process_utterance("you need to check the mail", bypass_wake=True, speak=False)
+        self.assertIn("Added for me, Callie: Check the mail.", agent["spoken_text"])
+        self.assertEqual(self.daemon.desk.list_tasks(assignee="agent")[0]["assignee"], "agent")
+
+        other = await self.daemon.process_utterance("remind Sam to call the school", bypass_wake=True, speak=False)
+        self.assertIn("Added for Sam: Call the school.", other["spoken_text"])
+        self.assertEqual(self.daemon.desk.list_tasks(assignee="Sam")[0]["assignee"], "Sam")
+
+        listed = await self.daemon.process_utterance("what's on the list", bypass_wake=True, speak=False)
+        self.assertIn("You: Buy milk.", listed["spoken_text"])
+        self.assertIn("Me, Callie: Check the mail.", listed["spoken_text"])
+        self.assertIn("Sam: Call the school.", listed["spoken_text"])
+
+        done = await self.daemon.process_utterance("mark buy milk done", bypass_wake=True, speak=False)
+        self.assertIn("Done. You: Buy milk.", done["spoken_text"])
+        self.assertTrue(any(task["title"] == "Buy milk" and task["done"] for task in self.daemon.desk.list_tasks()))
+
+        removed = await self.daemon.process_utterance(
+            "delete the task check the mail", bypass_wake=True, speak=False
+        )
+        self.assertIn("Removed Me, Callie: Check the mail.", removed["spoken_text"])
+        self.assertEqual(self.daemon.desk.list_tasks(assignee="agent"), [])
+
+        self.daemon.router.route = fake_route  # type: ignore[method-assign]
+        fine = await self.daemon.process_utterance("I'm fine", bypass_wake=True, speak=False)
+        self.assertEqual(fine["spoken_text"], "Hello from the model.")
+        self.assertEqual(self.daemon.desk.user_name(), "Nate")
+
+        openings_before = sum(1 for item in self.daemon._transcript_history if item.get("meta") == "Opening")
+        await self.daemon.set_call_state("sleep", reason="manual")
+        await self.daemon.set_call_state("connected", reason="wake")
+        self.assertEqual(
+            sum(1 for item in self.daemon._transcript_history if item.get("meta") == "Opening"),
+            openings_before,
+        )
+        await self.daemon.set_call_state("disconnected")
+        await self.daemon.set_call_state("connected", reason="manual")
+        openings = [item for item in self.daemon._transcript_history if item.get("meta") == "Opening"]
+        self.assertEqual(len(openings), openings_before + 1)
+        self.assertIn("Hi Nate.", openings[-1]["text"])
+        self.assertIn("Sam: Call the school.", openings[-1]["text"])
+        self.assertNotIn("Buy milk", openings[-1]["text"])
+
+        prompt = self.daemon.router._build_compact_voice_system_prompt("hello there")
+        self.assertIn("The user's name is Nate.", prompt)
+        self.assertIn("Sam: Call the school.", prompt)
+
+    def test_task_phrases_reject_a_claim_that_nothing_was_written(self) -> None:
+        added = resolve_builtin_command("Add to my tasks to look for land and text.")
+        assert added is not None
+        self.assertEqual(added[0], "tasks.add")
+        self.assertEqual(added[1], {"title": "Look for land and text", "assignee": "user"})
+
+        research = resolve_builtin_command(
+            "Add to my tasks to research powerful computers for artificial intelligence."
+        )
+        assert research is not None
+        self.assertEqual(
+            research[1]["title"],
+            "Research powerful computers for artificial intelligence",
+        )
+        onto = resolve_builtin_command("add buy milk to my tasks")
+        assert onto is not None
+        self.assertEqual(onto[1]["title"], "Buy milk")
+        put = resolve_builtin_command("put call the school on my to-do list")
+        assert put is not None
+        self.assertEqual(put[1]["title"], "Call the school")
+        bare = resolve_builtin_command("can you add a task to check the mail")
+        assert bare is not None
+        self.assertEqual(bare[1]["title"], "Check the mail")
+        self.assertIsNone(resolve_builtin_command("add that to my tasks"))
+
+        self.assertTrue(reply_claims_task_change(
+            "Okay, I have added looking for land and text to your list of things to do, Nate."
+        ))
+        self.assertTrue(reply_claims_task_change("I'll add that to your tasks."))
+        self.assertFalse(reply_claims_task_change(
+            "I cannot add tasks because no one has asked me for help yet, Nate."
+        ))
+        self.assertFalse(reply_claims_task_change("I didn't change the list."))
+
+    def test_get_recent_counts_backward_and_history_stops_at_the_context_budget(self) -> None:
+        one = resolve_builtin_command("get_recent 1")
+        assert one is not None
+        self.assertEqual(one[0], "callie.recent")
+        self.assertEqual(one[1]["index"], 1)
+        two = resolve_builtin_command("show recent two")
+        assert two is not None
+        self.assertEqual(two[1]["index"], 2)
+        self.assertIsNone(resolve_builtin_command("get recent results from the lab"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg = ConfigManager(path=tmp / "config.json")
+            reg = RegistryStore(path=tmp / "registry.json")
+            mem = MemoryStore(path=tmp / "memories.json")
+            desk = DeskStore(path=tmp / "desk.json")
+            router = HybridRouter(
+                config=cfg,
+                registry=reg,
+                llm=LLMClient(cfg),
+                cmd_ctx=CommandContext(cfg, reg, memories=mem, desk=desk, dry_run=True),
+                memories=mem,
+            )
+            router._append_history("remind me to buy milk", "Added for you: Buy milk.")
+            router._append_history("what time is it", "It's 3:40 PM.")
+            self.assertIn("It's 3:40 PM.", router.recent_message(1))
+            self.assertIn("what time is it", router.recent_message(2).lower())
+            self.assertIn("remind me to buy milk", router.recent_message(4).lower())
+            self.assertIn("only have 4", router.recent_message(5))
+
+            models = cfg.get()["models"]
+            for model in models:
+                if model.get("id") == cfg.get_value("active_model_id"):
+                    model["num_ctx"] = 1600
+            cfg.update({"models": models})
+            router._append_history("A" * 900, "B" * 900)
+            router._append_history("newest user", "newest reply")
+            selected = router._select_chat_history("hello there")
+            blob = " ".join(str(msg.get("content") or "") for msg in selected)
+            self.assertIn("newest user", blob)
+            self.assertNotIn("A" * 40, blob)
+
+    async def test_spoken_task_add_and_get_recent_do_not_invent_a_write(self) -> None:
+        await self.daemon.set_call_state("connected")
+        added = await self.daemon.process_utterance(
+            "Add to my tasks to look for land and text.",
+            bypass_wake=True,
+            speak=False,
+        )
+        self.assertIn("Added for you: Look for land and text.", added["spoken_text"])
+        self.assertEqual(
+            [task["title"] for task in self.daemon.desk.list_tasks()],
+            ["Look for land and text"],
+        )
+        earlier = await self.daemon.process_utterance("get recent 2", bypass_wake=True, speak=False)
+        self.assertEqual(earlier["tier"], "tree")
+        self.assertIn("look for land and text", earlier["spoken_text"].lower())
+
+        mock_state = _MockOpenAIState()
+        mock_state.chat_overrides = [
+            "Okay, I have added looking for land and text to your list of things to do, Nate.",
+        ]
+        srv, base_url = _start_mock_ollama_server(mock_state)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                cfg = ConfigManager(path=tmp / "config.json")
+                cfg.upsert_provider({
+                    "id": "ollama",
+                    "name": "Mock Ollama",
+                    "kind": "ollama",
+                    "base_url": base_url,
+                    "api_key": "",
+                })
+                cfg.set_active_model("ollama:qwen3.5:4b")
+                reg = RegistryStore(path=tmp / "registry.json")
+                mem = MemoryStore(path=tmp / "memories.json")
+                desk = DeskStore(path=tmp / "desk.json")
+                router = HybridRouter(
+                    config=cfg,
+                    registry=reg,
+                    llm=LLMClient(cfg),
+                    cmd_ctx=CommandContext(cfg, reg, memories=mem, desk=desk, dry_run=True),
+                    memories=mem,
+                )
+                lied = await router.route("How was the garden this morning")
+                self.assertEqual(lied.spoken_text, "I didn't change the list.")
+                self.assertEqual(desk.list_tasks(), [])
+                self.assertTrue(lied.desk_changed is False)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

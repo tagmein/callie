@@ -11,7 +11,7 @@ from typing import Any
 import psutil
 
 from . import __version__
-from .config import detect_host_os_name, model_supports_thinking
+from .config import detect_host_os_name, model_supports_thinking, normalize_companion_mode
 from .memory import ToolExecutionResult
 
 ABOUT_TOPICS = (
@@ -55,7 +55,7 @@ _SETTINGS_CHANGE_RE = re.compile(
 
 _TREE_TOPIC_RES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(
-        r"\b(?:about yourself|about you|about callie|about kaly|about kali|"
+        r"\b(?:about yourself|about you|about callie|about kaly|about kali(?!\s+linux)|"
         r"tell me about yourself|tell me about you|tell me about callie|"
         r"what can you tell me about yourself|"
         r"who are you|what are you(?!\s+(?:doing|thinking|working)))\b"
@@ -201,6 +201,7 @@ def _runtime_block(ctx: Any) -> dict[str, Any]:
         "active_model_supports_thinking": model_supports_thinking(active),
         "active_model_compact_prompt": bool(active.get("compact_prompt")) or "qwen3.5" in str(active.get("model_name", "")).lower(),
         "thinking_enabled": bool(cfg.get("thinking_enabled", False)) and model_supports_thinking(active),
+        "companion_mode": normalize_companion_mode(cfg.get("companion_mode")),
         "voice_id": voice_id,
         "tts_speed": cfg.get("tts_speed"),
         "tts_volume": cfg.get("tts_volume"),
@@ -272,8 +273,9 @@ def _sections() -> dict[str, str]:
             "qwen3.5:4b is a Q4_K_M 4.2B model, about 3.3 GB, context 4096, runner llamacpp. "
             "Its hybrid cache cannot reuse a previous prompt, so the whole prompt is re-read at roughly "
             "24 tokens per second before any reply tokens. Generation is roughly 7 tokens per second. "
-            "Because of that, qwen3.5 uses a short voice prompt, at most four memories, two short history turns, "
-            "no memory-tool schema unless the user is actually talking about memories, and a 96 token cap. "
+            "Because of that, qwen3.5 uses a short voice prompt, at most four memories, and only the recent turns that fit in the context window. "
+            "get recent 1 reads the latest earlier message, and a higher number reads further back. "
+            "There is no memory-tool schema unless the user is actually talking about memories, and replies stay within a 96 token cap. "
             "Thinking is a separate preference, thinking_enabled, default off. It is sent as Ollama's think field. "
             "The router JSON decision call always forces think off. Models whose names look like qwen3, gemma, "
             "nemotron, deepseek-r1, or phi4 can think; smollm, llama3, and phi3 cannot. "
@@ -299,20 +301,29 @@ def _sections() -> dict[str, str]:
             "The router has four layers and stops at the first one that handles the utterance. "
             "Tier 0 is a deterministic decision tree in callie/decision_tree.py. It handles time, date, "
             "system status, volume, media, timers, app launch, sleep, disconnect, model and voice changes, "
-            "thinking on or off, pointers, and custom commands. It does not call a model. "
+            "thinking on or off, companion mode, pointers, and custom commands. It does not call a model. "
             "Tier 0.5 is a keyword gate. Greetings, jokes, and ordinary chat skip the decision model. "
             "Tier 1 is one JSON chat, think forced off, schema-constrained, used when the words look like "
             "a command the tree missed. Implausible JSON is rejected and the turn falls through. "
-            "Tier 2 is the conversational call. The system prompt says she is Callie, forbids markdown, "
+            "Tier 2 is the conversational call. Companion mode is companion or helpful. "
+            "Helpful mode treats messy wording as transcription noise, answers what is clear, "
+            "and does not agree with a false claim. "
+            "The system prompt says she is Callie, forbids markdown, "
             "injects the local time, and includes a short memory briefing. Memory tools are offered when "
             "the utterance is about remembering, listing, or forgetting. about_callie is offered when the "
             "utterance is about how she is built. Otherwise a compact model is called with no tools, "
             "because the tool schema itself is hundreds of tokens and qwen3.5 re-reads every token. "
             "Up to five tool rounds are allowed. A memory write claimed in prose but not executed is not trusted. "
+            "A task-list change claimed in prose is not trusted either. The task command has to run. "
+            "If it did not, she says the list was not changed. "
             "A request for a story calls start_story, then keeps prompting for the next spoken part. "
             "stop_story is withheld until two parts have been spoken, so an empty stop on the first call "
             "does not end the tale. Saying stop during the story ends it as well. It also stops after 20 parts. "
-            "History keeps recent turns, including tool calls, except the 0.6B model which only keeps a follow-up."
+            "History keeps as many recent turns as fit in the context window, including tool calls, "
+            "except the 0.6B model which only keeps a follow-up. "
+            "get recent N reads one earlier message, counting backward from the latest. "
+            "My Profile stores the user's name. The task list stores open work for you, for Callie, or for someone else by name. "
+            "On connect she says hello. If the name is missing she asks for it before she reads the list."
         ),
         "memory": (
             "Long-term memory is a JSON store of facts with id, content, category, tags, pinned, and timestamps. "
@@ -383,6 +394,7 @@ def _spoken_summary(topic: str, runtime: dict[str, Any]) -> str:
     if topic == "router":
         return (
             f"{lead} Exact commands such as time, volume, and system status never call the model. "
+            f"Companion mode is {runtime.get('companion_mode') or 'companion'}. "
             "Ordinary conversation does. Questions about how I work can call the about_callie tool."
         )
     if topic == "memory":

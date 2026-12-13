@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .about import tree_about_topic
+from .desk import match_task_command
 from .registry import RegistryStore, normalize_phrase
 from .wake import is_wake_token, strip_trailing_vocative_wake
 
@@ -229,6 +230,21 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
     if not norm:
         return None
 
+    task_hit = match_task_command(cleaned)
+    if task_hit is not None:
+        command_id, args = task_hit
+        return command_id, args, f"tasks:{command_id.split('.')[-1]}"
+
+    recent = re.fullmatch(
+        r"(?:get|read|show) recent(?: messages?)?(?: (?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))?",
+        norm,
+    )
+    if recent:
+        raw_count = recent.group("count") or "1"
+        count = parse_spoken_number(raw_count)
+        if count is not None and count >= 1:
+            return "callie.recent", {"index": min(count, 32)}, "recent"
+
     # --- State transitions ---
     if norm in (
         "go to sleep", "go back to sleep", "you can go to sleep", "time to sleep",
@@ -251,6 +267,12 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
         "which voice are you using",
         "what voice are you using",
         "current voice",
+        "what mode are you in",
+        "which mode are you in",
+        "what mode is this",
+        "current mode",
+        "what modes do you have",
+        "which modes do you have",
     ):
         return "settings.get", {}, "settings:get"
 
@@ -337,6 +359,23 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
         norm,
     ) or re.match(r"^turn\s+thinking\s+off(?:\s+mode)?$", norm):
         return "settings.update", {"key": "thinking_enabled", "value": False}, "settings:thinking_off"
+
+    # 2d) Companion mode: companion (usual voice) or helpful (clear-part answers).
+    mode_name = re.match(
+        r"^(?:switch to|change to|use|enter|enable|turn on|start|set)\s+(?:the\s+)?(companion|helpful)(?:\s+mode)?$",
+        norm,
+    )
+    if mode_name is None:
+        mode_name = re.match(
+            r"^(?:set|change)\s+(?:the\s+)?mode\s+to\s+(companion|helpful)$",
+            norm,
+        )
+    if mode_name is None and norm in {"helpful mode", "companion mode"}:
+        chosen = norm.split()[0]
+        return "settings.update", {"key": "companion_mode", "value": chosen}, f"settings:mode_{chosen}"
+    if mode_name is not None:
+        chosen = mode_name.group(1)
+        return "settings.update", {"key": "companion_mode", "value": chosen}, f"settings:mode_{chosen}"
 
     # 3) Direct pointers in sleep mode
     if re.match(r"^(?:enable|turn on|allow)\s+direct\s+pointers?(?:\s+in\s+sleep(?:\s+mode)?)?$", norm):
@@ -469,6 +508,10 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
         return "settings.update", {"key": "open_ui", "value": "transcript"}, "ui:transcript"
     if norm in ("open memories", "open memories tab", "show memories tab", "open memories window", "open the memories tab"):
         return "settings.update", {"key": "open_ui", "value": "memories"}, "ui:memories"
+    if norm in ("open my profile", "show my profile", "open profile", "show profile"):
+        return "settings.update", {"key": "open_ui", "value": "profile"}, "ui:profile"
+    if norm in ("open tasks", "open the task list", "show the task list", "open my tasks"):
+        return "settings.update", {"key": "open_ui", "value": "tasks"}, "ui:tasks"
     if norm in ("open manage models", "manage models", "manage available models", "open model manager"):
         return "settings.update", {"key": "open_ui", "value": "models"}, "ui:models"
     if norm in ("open voice settings", "manage voices", "show voices window", "open speech settings"):

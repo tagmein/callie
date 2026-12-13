@@ -19,7 +19,9 @@ import numpy as np
 
 from .audio import SAMPLE_RATE, AudioSTTConfig, PipeWireAudioPipeline, analyze_audio_clip, measure_ambient_noise
 from .builtin_commands import BUILTIN_COMMANDS, CommandContext, TimerManager
-from .config import ConfigManager, default_socket_path, model_supports_thinking
+from .config import ConfigManager, default_socket_path, model_supports_thinking, normalize_companion_mode
+from .decision_tree import evaluate_decision_tree
+from .desk import DeskStore, parse_introduced_name, parse_pending_name
 from .earcons import EarconPlayer
 from .llm_client import LLMClient
 from .memory import MemoryStore
@@ -70,6 +72,7 @@ class CallieDaemon:
         self.config = config or ConfigManager()
         self.registry = registry or RegistryStore()
         self.memories = memories or MemoryStore(path=self.registry.path.parent / "memories.json")
+        self.desk = DeskStore(path=self.registry.path.parent / "desk.json")
         self.socket_path = socket_path or default_socket_path()
         self.enable_audio = enable_audio
         self.enable_tts = enable_tts
@@ -133,6 +136,7 @@ class CallieDaemon:
         self._benchmark_started_audio: bool = False
         self._benchmark_running: bool = False
         self._calibrating_mic: bool = False
+        self._name_prompt_pending: bool = False
         self._last_calibration: dict[str, Any] | None = None
         self._sync_stt_and_audio_config()
 
@@ -145,6 +149,7 @@ class CallieDaemon:
             open_ui_callback=self._open_ui,
             timer_manager=self.timer_manager,
             runtime_facts=self._about_runtime_facts,
+            desk=self.desk,
         )
         self.router = HybridRouter(
             config=self.config,
@@ -180,7 +185,11 @@ class CallieDaemon:
             asyncio.create_task(asyncio.to_thread(self.tts.preload), name="callie-preload-tts")
 
         if self.call_state in ("connected", "sleep"):
+            # The state is already connected, so set_call_state will not see a transition.
+            speak_hello = self.call_state == "connected"
             await self.set_call_state(self.call_state, reason="startup")
+            if speak_hello:
+                await self._speak_opening()
 
     async def stop(self) -> None:
         if self._sleep_timer_task:
@@ -317,7 +326,49 @@ class CallieDaemon:
 
         status = self.get_status_snapshot()
         await self._broadcast("status", status)
+        if new_state == "connected" and prev != "connected" and reason in ("manual", "startup"):
+            await self._speak_opening()
         return status
+
+    def _opening_line(self) -> str:
+        name = self.desk.user_name()
+        if not name:
+            self._name_prompt_pending = True
+            return "Hi, I'm Callie. What should I call you?"
+        self._name_prompt_pending = False
+        return f"Hi {name}. {self.desk.spoken_tasks()}"
+
+    async def _speak_opening(self) -> None:
+        line = self._opening_line()
+        await self._emit_output(line, "Opening")
+        if self.enable_tts and line:
+            self.processing_state = "speaking"
+            await self._broadcast("status", self.get_status_snapshot())
+            await asyncio.to_thread(self.tts.speak_blocking, line)
+            self.processing_state = "idle"
+        self._reset_activity_timer()
+        await self._broadcast("status", self.get_status_snapshot())
+
+    def _take_user_name(self, utterance: str) -> str | None:
+        """Store a name the user just gave. Bare names count only after she asked."""
+        introduced = parse_introduced_name(utterance)
+        pending = ""
+        if not introduced and self._name_prompt_pending and not self.desk.user_name():
+            if evaluate_decision_tree(utterance, self.registry) is None:
+                pending = parse_pending_name(utterance)
+        chosen = introduced or pending
+        if not chosen:
+            return None
+        was_empty = not self.desk.user_name()
+        try:
+            stored = self.desk.set_user_name(chosen)
+        except ValueError:
+            return None
+        self._name_prompt_pending = False
+        spoken = f"I'll call you {stored}."
+        if was_empty:
+            spoken = f"{spoken} {self.desk.spoken_tasks()}"
+        return spoken
 
     # ------------------------------------------------------------------
     # Audio / STT / TTS Callbacks
@@ -608,7 +659,7 @@ class CallieDaemon:
         ui_bin = Path.home() / ".local" / "bin" / "callie-ui"
         flag = (
             f"--{view}"
-            if view in ("transcript", "memories", "models", "commands", "voices", "stt")
+            if view in ("transcript", "memories", "profile", "tasks", "models", "commands", "voices", "stt")
             else "--transcript"
         )
         if ui_bin.exists():
@@ -862,6 +913,11 @@ class CallieDaemon:
 
         result: RouteResult | None = None
         try:
+            named = self._take_user_name(utterance)
+            if named:
+                result = RouteResult(named, named, "profile", "Profile", 0.0, desk_changed=True)
+            else:
+                result = None
             self._story_cancel.clear()
 
             async def _on_story_event(kind: str, text: str, meta: str) -> None:
@@ -881,6 +937,8 @@ class CallieDaemon:
             self.router.story_should_stop = self._story_cancel.is_set
             try:
                 for attempt in range(2):
+                    if result is not None and result.tier == "profile":
+                        break
                     try:
                         result = await self.router.route(utterance)
                     except Exception as exc:
@@ -931,6 +989,8 @@ class CallieDaemon:
 
             if result.memories_changed:
                 await self._broadcast("memories_updated", self._memories_payload())
+            if result.desk_changed:
+                await self._broadcast("desk_updated", self.desk.snapshot())
 
             meta = f"{result.route_label} · {result.latency_ms:.0f} ms"
             if result.display_text and not skip_final:
@@ -1200,6 +1260,7 @@ class CallieDaemon:
             "ptt_holding": self._ptt_active,
             "thinking_enabled": bool(self.config.get_value("thinking_enabled", False)),
             "thinking_supported": model_supports_thinking(active),
+            "companion_mode": normalize_companion_mode(self.config.get_value("companion_mode", "companion")),
             "pending_voice_draft": self.get_pending_voice_draft(),
             "has_pending_voice_draft": bool(self._pending_voice_chunks),
             "earcons_enabled": bool(self.config.get_value("earcons_enabled", True)),
@@ -1238,6 +1299,8 @@ class CallieDaemon:
             "pointer_count": len(self.registry.list_pointers()),
             "command_count": len(BUILTIN_COMMANDS) + len(self.registry.list_user_commands()),
             "memory_count": self.memories.count(),
+            "user_name": self.desk.user_name(),
+            "open_task_count": len(self.desk.list_tasks(include_done=False)),
             "active_stt_preset": detect_matching_preset(self.config.get()),
             "stt_benchmark_recording": self._benchmark_recording_step,
             "stt_benchmark_running": self._benchmark_running,
@@ -1514,6 +1577,50 @@ class CallieDaemon:
                 await self._broadcast("registry_updated", self._registry_payload())
                 await self._broadcast("status", self.get_status_snapshot())
             return {"ok": ok, "message": msg, "command": record}
+
+        if cmd == "GET_DESK":
+            return {"ok": True, **self.desk.snapshot()}
+
+        if cmd == "SET_USER_NAME":
+            try:
+                stored = self.desk.set_user_name(str(req.get("name") or ""))
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc), **self.desk.snapshot()}
+            self._name_prompt_pending = False
+            await self._broadcast("desk_updated", self.desk.snapshot())
+            await self._broadcast("status", self.get_status_snapshot())
+            return {"ok": True, "user_name": stored, **self.desk.snapshot()}
+
+        if cmd == "ADD_TASK":
+            try:
+                task = self.desk.add_task(
+                    str(req.get("title") or ""),
+                    str(req.get("assignee") or "user"),
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            await self._broadcast("desk_updated", self.desk.snapshot())
+            await self._broadcast("status", self.get_status_snapshot())
+            return {"ok": True, "task": task, **self.desk.snapshot()}
+
+        if cmd == "UPDATE_TASK":
+            task_id = str(req.get("id") or req.get("task_id") or "").strip()
+            if not task_id:
+                return {"ok": False, "error": "id is required."}
+            updated = self.desk.set_done(task_id, bool(req.get("done", True)))
+            if updated is None:
+                return {"ok": False, "error": "Task not found.", **self.desk.snapshot()}
+            await self._broadcast("desk_updated", self.desk.snapshot())
+            await self._broadcast("status", self.get_status_snapshot())
+            return {"ok": True, "task": updated, **self.desk.snapshot()}
+
+        if cmd == "DELETE_TASK":
+            removed = self.desk.delete_task(task_id=str(req.get("id") or req.get("task_id") or "").strip())
+            if removed is None:
+                return {"ok": False, "error": "Task not found.", **self.desk.snapshot()}
+            await self._broadcast("desk_updated", self.desk.snapshot())
+            await self._broadcast("status", self.get_status_snapshot())
+            return {"ok": True, "task": removed, **self.desk.snapshot()}
 
         if cmd == "LIST_MEMORIES":
             query = str(req.get("query") or "").strip()

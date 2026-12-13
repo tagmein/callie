@@ -26,7 +26,9 @@ class CallieIndicator extends PanelMenu.Button {
         this._activeVoiceId = '';
         this._voicesSignature = '';
         this._listenMode = 'live';
+        this._companionMode = 'companion';
         this._syncingListenMode = false;
+        this._syncingCompanionMode = false;
         this._syncingThinkingSwitch = false;
         this._thinkingSupported = false;
         this._icons = {
@@ -74,6 +76,14 @@ class CallieIndicator extends PanelMenu.Button {
             this._sendRpc({cmd: 'UPDATE_CONFIG', patch: {thinking_enabled: Boolean(state)}});
         });
 
+        this._modeSubmenu = new PopupMenu.PopupSubMenuMenuItem('Mode: Companion');
+        this._companionModeItem = new PopupMenu.PopupMenuItem('Companion');
+        this._helpfulModeItem = new PopupMenu.PopupMenuItem('Helpful');
+        this._companionModeItem.connect('activate', () => this._setCompanionMode('companion'));
+        this._helpfulModeItem.connect('activate', () => this._setCompanionMode('helpful'));
+        this._modeSubmenu.menu.addMenuItem(this._companionModeItem);
+        this._modeSubmenu.menu.addMenuItem(this._helpfulModeItem);
+
         this._modelSubmenu = new PopupMenu.PopupSubMenuMenuItem('Active Model');
         this._manageModelsItem = new PopupMenu.PopupMenuItem('Manage Available Models…');
         this._manageModelsItem.connect('activate', () => this._launchUi('--models'));
@@ -88,6 +98,12 @@ class CallieIndicator extends PanelMenu.Button {
         this._memoriesItem = new PopupMenu.PopupMenuItem('Show Memories');
         this._memoriesItem.connect('activate', () => this._launchUi('--memories'));
 
+        this._profileItem = new PopupMenu.PopupMenuItem('Show Profile');
+        this._profileItem.connect('activate', () => this._launchUi('--profile'));
+
+        this._tasksItem = new PopupMenu.PopupMenuItem('Show Tasks');
+        this._tasksItem.connect('activate', () => this._launchUi('--tasks'));
+
         this._commandsItem = new PopupMenu.PopupMenuItem('Commands, Pointers & Settings…');
         this._commandsItem.connect('activate', () => this._launchUi('--commands'));
 
@@ -101,6 +117,7 @@ class CallieIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(this._pushToTalkItem);
         this.menu.addMenuItem(this._spaceToSendItem);
         this.menu.addMenuItem(this._thinkingItem);
+        this.menu.addMenuItem(this._modeSubmenu);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this.menu.addMenuItem(this._modelSubmenu);
         this.menu.addMenuItem(this._manageModelsItem);
@@ -109,6 +126,8 @@ class CallieIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this.menu.addMenuItem(this._transcriptItem);
         this.menu.addMenuItem(this._memoriesItem);
+        this.menu.addMenuItem(this._profileItem);
+        this.menu.addMenuItem(this._tasksItem);
         this.menu.addMenuItem(this._commandsItem);
 
         this._menuOpenId = this.menu.connect('open-state-changed', (_menu, isOpen) => {
@@ -128,6 +147,12 @@ class CallieIndicator extends PanelMenu.Button {
         if (this._syncingListenMode || mode === this._listenMode)
             return;
         this._sendRpc({cmd: 'UPDATE_CONFIG', patch: {listen_mode: mode}});
+    }
+
+    _setCompanionMode(mode) {
+        if (this._syncingCompanionMode || mode === this._companionMode)
+            return;
+        this._sendRpc({cmd: 'UPDATE_CONFIG', patch: {companion_mode: mode}});
     }
 
     _launchUi(flag) {
@@ -170,6 +195,21 @@ class CallieIndicator extends PanelMenu.Button {
             this._syncingThinkingSwitch = false;
         }
 
+        const companionMode = status.companion_mode === 'helpful' ? 'helpful' : 'companion';
+        this._companionMode = companionMode;
+        this._modeSubmenu.label.text = companionMode === 'helpful' ? 'Mode: Helpful' : 'Mode: Companion';
+        this._syncingCompanionMode = true;
+        try {
+            this._companionModeItem.setOrnament(
+                companionMode === 'companion' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
+            );
+            this._helpfulModeItem.setOrnament(
+                companionMode === 'helpful' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
+            );
+        } finally {
+            this._syncingCompanionMode = false;
+        }
+
         let statusText = 'Callie: Disconnected';
         if (state === 'connected') {
             const rem = status.sleep_remaining_sec;
@@ -203,7 +243,8 @@ class CallieIndicator extends PanelMenu.Button {
         const ptrCount = status.pointer_count ?? 0;
         const memCount = status.memory_count;
         const memPart = typeof memCount === 'number' ? ` · ${memCount} mems` : '';
-        this._modelHintItem.label.text = `${activeLabel} · Voice: ${activeVoiceLabel} · ${ptrCount} ptrs${memPart}`;
+        const modePrefix = this._companionMode === 'helpful' ? 'Helpful · ' : '';
+        this._modelHintItem.label.text = `${modePrefix}${activeLabel} · Voice: ${activeVoiceLabel} · ${ptrCount} ptrs${memPart}`;
 
         const models = Array.isArray(status.models) ? status.models : [];
         const sig = `${activeId}::` + models.map(m => `${m.id}:${m.label}`).join('|');

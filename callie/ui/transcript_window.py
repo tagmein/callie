@@ -12,6 +12,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GLib, Gtk
 
+from ..config import COMPANION_MODES
 from ..memory import MEMORY_CATEGORIES, normalize_tags
 from .commands_dialog import CommandsSettingsWindow
 from .ipc import CallieIPCClient
@@ -23,6 +24,13 @@ def _resolve_listen_mode(listen_mode: str, space_to_send: bool) -> str:
     if mode in ("live", "push_to_talk", "space_to_send"):
         return mode
     return "space_to_send" if space_to_send else "live"
+
+
+def _resolve_companion_mode(mode: str) -> str:
+    text = " ".join((mode or "").strip().lower().replace("-", " ").replace("_", " ").split())
+    if text in {"helpful", "helpful mode"}:
+        return "helpful"
+    return "companion"
 
 
 def decide_transcript_key_action(
@@ -125,6 +133,7 @@ class TranscriptWindow(Adw.ApplicationWindow):
         self._call_state: str = "disconnected"
         self._processing_state: str = "idle"
         self._listen_mode: str = "live"
+        self._companion_mode: str = "companion"
         self._space_to_send: bool = False
         self._space_down: bool = False
         self._ptt_holding: bool = False
@@ -135,6 +144,8 @@ class TranscriptWindow(Adw.ApplicationWindow):
         self._partial_text: str = ""
         self._commit_in_flight: bool = False
         self._memories: list[dict[str, Any]] = []
+        self._user_name: str = ""
+        self._tasks: list[dict[str, Any]] = []
         self._memory_rows: list[Gtk.Widget] = []
         self._editing_memory_id: str | None = None
         self._memories_error: str = ""
@@ -145,6 +156,7 @@ class TranscriptWindow(Adw.ApplicationWindow):
         self.connect("close-request", self._on_close)
         self.ipc.call_async({"cmd": "STATUS"}, self._on_status_reply)
         self.ipc.call_async({"cmd": "LIST_MEMORIES"}, self._on_memories_reply)
+        self.ipc.call_async({"cmd": "GET_DESK"}, self._on_desk_reply)
 
     def _on_close(self, *_args) -> bool:
         self.ipc.remove_listener(self._on_ipc_event)
@@ -234,6 +246,13 @@ class TranscriptWindow(Adw.ApplicationWindow):
         self._btn_thinking.set_focus_on_click(False)
         self._btn_thinking.connect("toggled", self._on_thinking_toggled)
         ctrl_bar.append(self._btn_thinking)
+
+        self._mode_dropdown = Gtk.DropDown.new_from_strings([label for _mode_id, label in COMPANION_MODES])
+        self._mode_dropdown.set_tooltip_text(
+            "Companion is the usual voice. Helpful answers what is clear and does not agree with a false claim."
+        )
+        self._mode_dropdown.connect("notify::selected", self._on_mode_dropdown_changed)
+        ctrl_bar.append(self._mode_dropdown)
 
         # Mic input level meter
         self._level_bar = Gtk.LevelBar(
@@ -368,6 +387,8 @@ class TranscriptWindow(Adw.ApplicationWindow):
         self._memories_page = self._stack.add_titled_with_icon(
             mem_scroll, "memories", "Memories", "user-bookmarks-symbolic"
         )
+        self._build_profile_page()
+        self._build_tasks_page()
         self._stack.connect("notify::visible-child-name", self._on_visible_tab_changed)
         main_box.append(self._stack)
 
@@ -488,18 +509,165 @@ class TranscriptWindow(Adw.ApplicationWindow):
         win = CommandsSettingsWindow(self.ipc, parent=self, initial_tab=tab)
         win.present()
 
+    def _build_profile_page(self) -> None:
+        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=14,
+            margin_top=14,
+            margin_bottom=18,
+            margin_start=16,
+            margin_end=16,
+        )
+        scroll.set_child(box)
+        group = Adw.PreferencesGroup(
+            title="My Profile",
+            description="Callie asks for this when you connect, until a name is saved.",
+        )
+        self._name_row = Adw.EntryRow(title="Your name")
+        group.add(self._name_row)
+        save = Gtk.Button(label="Save name")
+        save.add_css_class("suggested-action")
+        save.set_halign(Gtk.Align.START)
+        save.connect("clicked", self._on_save_name)
+        box.append(group)
+        box.append(save)
+        self._stack.add_titled_with_icon(scroll, "profile", "Profile", "avatar-default-symbolic")
+
+    def _build_tasks_page(self) -> None:
+        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=14,
+            margin_top=14,
+            margin_bottom=18,
+            margin_start=16,
+            margin_end=16,
+        )
+        scroll.set_child(box)
+        editor = Adw.PreferencesGroup(
+            title="Add a task",
+            description="You means the person in Profile. Callie means her. Any other name is someone else.",
+        )
+        self._task_title_row = Adw.EntryRow(title="Task")
+        editor.add(self._task_title_row)
+        self._task_who_row = Adw.ComboRow(title="For")
+        self._task_who_row.set_model(Gtk.StringList.new(["You", "Callie", "Someone else"]))
+        self._task_who_row.connect("notify::selected", self._on_task_who_changed)
+        editor.add(self._task_who_row)
+        self._task_other_row = Adw.EntryRow(title="Their name")
+        self._task_other_row.set_visible(False)
+        editor.add(self._task_other_row)
+        add = Gtk.Button(label="Add task")
+        add.add_css_class("suggested-action")
+        add.set_halign(Gtk.Align.START)
+        add.connect("clicked", self._on_add_task)
+        box.append(editor)
+        box.append(add)
+        self._tasks_group = Adw.PreferencesGroup(title="Open tasks")
+        self._task_rows: list[Gtk.Widget] = []
+        box.append(self._tasks_group)
+        self._tasks_page = self._stack.add_titled_with_icon(scroll, "tasks", "Tasks", "view-list-symbolic")
+
+    def _on_task_who_changed(self, combo: Adw.ComboRow, _pspec: Any) -> None:
+        self._task_other_row.set_visible(int(combo.get_selected()) == 2)
+
+    def _on_save_name(self, *_args) -> None:
+        name = self._name_row.get_text().strip()
+        if not name:
+            return
+        self.ipc.call_async({"cmd": "SET_USER_NAME", "name": name}, self._on_desk_reply)
+
+    def _task_assignee_from_form(self) -> str:
+        who = int(self._task_who_row.get_selected())
+        if who == 1:
+            return "agent"
+        if who == 2:
+            return self._task_other_row.get_text().strip() or "user"
+        return "user"
+
+    def _on_add_task(self, *_args) -> None:
+        title = self._task_title_row.get_text().strip()
+        if not title:
+            return
+        self.ipc.call_async(
+            {"cmd": "ADD_TASK", "title": title, "assignee": self._task_assignee_from_form()},
+            self._on_task_added,
+        )
+
+    def _on_task_added(self, res: dict[str, Any]) -> None:
+        if res.get("ok"):
+            self._task_title_row.set_text("")
+        self._on_desk_reply(res)
+
+    def _on_desk_reply(self, res: dict[str, Any]) -> None:
+        if res.get("ok") or isinstance(res.get("tasks"), list):
+            self._apply_desk(res)
+
+    def _apply_desk(self, data: dict[str, Any]) -> None:
+        self._user_name = str(data.get("user_name") or "")
+        self._tasks = list(data.get("tasks") or [])
+        if hasattr(self, "_name_row") and not self._name_row.has_focus():
+            self._name_row.set_text(self._user_name)
+        self._render_tasks()
+
+    def _render_tasks(self) -> None:
+        if not hasattr(self, "_tasks_group"):
+            return
+        for row in self._task_rows:
+            self._tasks_group.remove(row)
+        self._task_rows.clear()
+        open_tasks = [task for task in self._tasks if not task.get("done")]
+        done_tasks = [task for task in self._tasks if task.get("done")]
+        self._tasks_group.set_title(f"Tasks ({len(open_tasks)} open)")
+        if hasattr(self, "_tasks_page"):
+            self._tasks_page.set_badge_number(len(open_tasks))
+        if not self._tasks:
+            empty = Adw.ActionRow(title="Nothing on the list")
+            self._tasks_group.add(empty)
+            self._task_rows.append(empty)
+            return
+        for task in [*open_tasks, *done_tasks]:
+            who = {"user": "You", "agent": "Me, Callie"}.get(str(task.get("assignee")), str(task.get("assignee") or ""))
+            row = Adw.ActionRow(title=str(task.get("title") or ""), subtitle=who)
+            check = Gtk.CheckButton(active=bool(task.get("done")))
+            check.connect("toggled", self._on_task_check, str(task.get("id") or ""))
+            delete = Gtk.Button(icon_name="user-trash-symbolic", css_classes=["flat"])
+            delete.connect("clicked", self._on_delete_task, str(task.get("id") or ""))
+            row.add_prefix(check)
+            row.add_suffix(delete)
+            self._tasks_group.add(row)
+            self._task_rows.append(row)
+
+    def _on_task_check(self, btn: Gtk.CheckButton, task_id: str) -> None:
+        self.ipc.call_async(
+            {"cmd": "UPDATE_TASK", "id": task_id, "done": bool(btn.get_active())},
+            self._on_desk_reply,
+        )
+
+    def _on_delete_task(self, _btn: Gtk.Button, task_id: str) -> None:
+        self.ipc.call_async({"cmd": "DELETE_TASK", "id": task_id}, self._on_desk_reply)
+
     def select_tab(self, tab: str) -> None:
-        if tab in ("transcript", "memories") and hasattr(self, "_stack"):
+        if tab in ("transcript", "memories", "profile", "tasks") and hasattr(self, "_stack"):
             self._stack.set_visible_child_name(tab)
             if tab == "memories":
                 self.refresh_memories()
+            elif tab in ("profile", "tasks"):
+                self.refresh_desk()
 
     def refresh_memories(self) -> None:
         self.ipc.call_async({"cmd": "LIST_MEMORIES"}, self._on_memories_reply)
 
+    def refresh_desk(self) -> None:
+        self.ipc.call_async({"cmd": "GET_DESK"}, self._on_desk_reply)
+
     def _on_visible_tab_changed(self, stack: Adw.ViewStack, _pspec: Any) -> None:
-        if stack.get_visible_child_name() == "memories":
+        name = stack.get_visible_child_name()
+        if name == "memories":
             self.refresh_memories()
+        elif name in ("profile", "tasks"):
+            self.refresh_desk()
 
     def _set_state(self, state: str) -> None:
         if self._syncing_controls:
@@ -510,6 +678,18 @@ class TranscriptWindow(Adw.ApplicationWindow):
         if self._syncing_controls or mode == self._listen_mode:
             return
         self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": {"listen_mode": mode}})
+
+    def _on_mode_dropdown_changed(self, dropdown: Gtk.DropDown, _pspec: Any) -> None:
+        if self._syncing_controls:
+            return
+        idx = int(dropdown.get_selected())
+        if idx < 0 or idx >= len(COMPANION_MODES):
+            return
+        mode = COMPANION_MODES[idx][0]
+        if mode == self._companion_mode:
+            return
+        self._companion_mode = mode
+        self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": {"companion_mode": mode}})
 
     def _on_thinking_toggled(self, btn: Gtk.ToggleButton) -> None:
         if self._syncing_controls or not self._thinking_supported:
@@ -642,6 +822,14 @@ class TranscriptWindow(Adw.ApplicationWindow):
         else:
             self._btn_live.set_active(True)
 
+    def _sync_mode_dropdown(self) -> None:
+        selected = 0
+        for idx, (mode_id, _label) in enumerate(COMPANION_MODES):
+            if mode_id == self._companion_mode:
+                selected = idx
+                break
+        self._mode_dropdown.set_selected(selected)
+
     def _update_draft_banner(self) -> None:
         combined = " ".join(p for p in (self._pending_draft_text, self._partial_text) if p).strip()
         ptt = self._listen_mode == "push_to_talk"
@@ -743,15 +931,21 @@ class TranscriptWindow(Adw.ApplicationWindow):
         if ev == "status":
             self._apply_status(data)
         elif ev == "config_updated":
-            if "listen_mode" in data or "space_to_send" in data:
-                self._listen_mode = _resolve_listen_mode(
-                    str(data.get("listen_mode") or ""),
-                    bool(data.get("space_to_send", False)),
-                )
-                self._space_to_send = self._listen_mode == "space_to_send"
+            if "listen_mode" in data or "space_to_send" in data or "companion_mode" in data:
+                if "listen_mode" in data or "space_to_send" in data:
+                    self._listen_mode = _resolve_listen_mode(
+                        str(data.get("listen_mode") or ""),
+                        bool(data.get("space_to_send", False)),
+                    )
+                    self._space_to_send = self._listen_mode == "space_to_send"
+                if "companion_mode" in data:
+                    self._companion_mode = _resolve_companion_mode(str(data.get("companion_mode") or ""))
                 self._syncing_controls = True
                 try:
-                    self._sync_listen_buttons()
+                    if "listen_mode" in data or "space_to_send" in data:
+                        self._sync_listen_buttons()
+                    if "companion_mode" in data:
+                        self._sync_mode_dropdown()
                 finally:
                     self._syncing_controls = False
                 self._update_draft_banner()
@@ -792,6 +986,8 @@ class TranscriptWindow(Adw.ApplicationWindow):
                 pending=bool(data.get("pending")),
                 replaces=str(data.get("replaces") or ""),
             )
+        elif ev == "desk_updated":
+            self._apply_desk(data)
         elif ev == "memories_updated":
             if isinstance(data.get("memories"), list):
                 self._memories_error = ""
@@ -808,6 +1004,7 @@ class TranscriptWindow(Adw.ApplicationWindow):
             str(st.get("listen_mode") or ""),
             bool(st.get("space_to_send", False)),
         )
+        self._companion_mode = _resolve_companion_mode(str(st.get("companion_mode") or ""))
         space_to_send = self._listen_mode == "space_to_send"
         ptt = self._listen_mode == "push_to_talk"
         pending_draft = str(st.get("pending_voice_draft", "")).strip()
@@ -845,13 +1042,16 @@ class TranscriptWindow(Adw.ApplicationWindow):
                 extra = f" · sleep in {int(rem)}s"
             else:
                 extra = ""
-            self._title_widget.set_subtitle(f"Connected{extra} · {active_label}")
+            helpful = " · Helpful" if self._companion_mode == "helpful" else ""
+            self._title_widget.set_subtitle(f"Connected{extra}{helpful} · {active_label}")
         elif state == "sleep":
             mode_tag = " · Push to Talk" if ptt else (" · Space-to-Send" if space_to_send else "")
-            self._title_widget.set_subtitle(f'Sleep (say "Callie" or "Kaly"){mode_tag} · {active_label}')
+            helpful = " · Helpful" if self._companion_mode == "helpful" else ""
+            self._title_widget.set_subtitle(f'Sleep (say "Callie" or "Kaly"){mode_tag}{helpful} · {active_label}')
         else:
             mode_tag = " · Push to Talk" if ptt else (" · Space-to-Send" if space_to_send else "")
-            self._title_widget.set_subtitle(f"Disconnected{mode_tag} · {active_label}")
+            helpful = " · Helpful" if self._companion_mode == "helpful" else ""
+            self._title_widget.set_subtitle(f"Disconnected{mode_tag}{helpful} · {active_label}")
 
         self._syncing_controls = True
         try:
@@ -863,6 +1063,7 @@ class TranscriptWindow(Adw.ApplicationWindow):
                 self._btn_disconnected.set_active(True)
 
             self._sync_listen_buttons()
+            self._sync_mode_dropdown()
 
             supported = bool(st.get("thinking_supported", False))
             thinking_on = bool(st.get("thinking_enabled", False)) and supported

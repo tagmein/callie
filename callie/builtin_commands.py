@@ -18,7 +18,12 @@ import psutil
 
 from .about import build_about_report, tree_about_topic
 from .android import AdbClient, AndroidError, spoken_app_name, spoken_label
-from .config import ConfigManager, model_supports_thinking, normalize_listen_mode
+from .config import (
+    ConfigManager,
+    model_supports_thinking,
+    normalize_companion_mode,
+    normalize_listen_mode,
+)
 from .registry import RegistryStore, validate_safe_shell
 from .voices import get_voice_entry, list_voices_with_status, resolve_voice_hint
 
@@ -36,6 +41,8 @@ class CommandContext:
     timer_manager: "TimerManager | None" = None
     llm_runner: Callable[[str], Awaitable[str]] | None = None
     runtime_facts: Callable[[], dict[str, Any]] | None = None
+    desk: Any = None
+    recent_lookup: Callable[[int], str] | None = None
     dry_run: bool = False
     android: AdbClient | None = None
 
@@ -49,6 +56,7 @@ class CommandResult:
     state_transition: str | None = None
     config_changed: bool = False
     registry_changed: bool = False
+    desk_changed: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -227,13 +235,14 @@ BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
             "sleep_timeout_sec (5..600), voice_submit_delay_ms (0..5000, wait after listening before sending), "
             "direct_pointers_in_sleep (bool), listen_mode (live|push_to_talk|space_to_send), space_to_send (bool), "
             "earcons_enabled (bool), thinking_enabled (bool, only on models that support thinking), "
+            "companion_mode (companion|helpful), "
             "open_ui ('transcript'|'memories'|'models'|'commands'|'voices'|'stt')."
         ),
         "args_schema": {
             "key": (
                 "'active_model_id'|'tts_voice_id'|'tts_speed'|'tts_volume'|'tts_noise_scale'|"
                 "'tts_noise_w'|'tts_sentence_silence'|'sleep_timeout_sec'|'voice_submit_delay_ms'|'direct_pointers_in_sleep'|"
-                "'listen_mode'|'space_to_send'|'earcons_enabled'|'thinking_enabled'|'tts_rate'|'open_ui'"
+                "'listen_mode'|'space_to_send'|'earcons_enabled'|'thinking_enabled'|'companion_mode'|'tts_rate'|'open_ui'"
             ),
             "value": "string | number | boolean",
         },
@@ -247,6 +256,7 @@ BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
             "set voice delay to 1 second",
             "enable direct pointers in sleep mode",
             "switch to push to talk",
+            "switch to helpful mode",
             "enable press space to send",
             "enable thinking",
             "disable thinking",
@@ -285,12 +295,47 @@ BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
         "args_schema": {},
         "examples": ["list my pointers", "what triggers are set"],
     },
+    "callie.recent": {
+        "id": "callie.recent",
+        "name": "Read an Earlier Message",
+        "description": "Read one earlier message in this conversation. 1 is the latest, 2 is the one before that.",
+        "args_schema": {"index": "int"},
+        "examples": ["get recent 1", "get recent 2", "show recent 3"],
+    },
     "callie.sleep": {
         "id": "callie.sleep",
         "name": "Go to Sleep",
         "description": "Transition Callie from Connected to Sleep (listening only for wake word).",
         "args_schema": {},
         "examples": ["go to sleep", "sleep now", "end call"],
+    },
+    "tasks.add": {
+        "id": "tasks.add",
+        "name": "Add Task",
+        "description": "Add a task for the user (you), for Callie (me), or for someone else named in the request.",
+        "args_schema": {"title": "str", "assignee": "user|agent|name"},
+        "examples": ["remind me to buy milk", "you need to check the mail", "remind Sam to call the school"],
+    },
+    "tasks.list": {
+        "id": "tasks.list",
+        "name": "Read Task List",
+        "description": "Speak open tasks. You means the user, me means Callie, and any other name is someone else.",
+        "args_schema": {"assignee": "optional user|agent"},
+        "examples": ["what's on the list", "what do I need to do", "what do you need to do"],
+    },
+    "tasks.done": {
+        "id": "tasks.done",
+        "name": "Finish Task",
+        "description": "Mark one open task done.",
+        "args_schema": {"title": "str"},
+        "examples": ["mark buy milk done", "check off buy milk"],
+    },
+    "tasks.delete": {
+        "id": "tasks.delete",
+        "name": "Delete Task",
+        "description": "Remove one task from the list.",
+        "args_schema": {"title": "str"},
+        "examples": ["delete the task buy milk"],
     },
     "callie.disconnect": {
         "id": "callie.disconnect",
@@ -327,6 +372,36 @@ def _format_submit_delay(value: Any) -> str:
         seconds = ms // 1000
         return f"{seconds} second" + ("s" if seconds != 1 else "")
     return f"{ms} milliseconds"
+
+
+def _execute_task_command(command_id: str, args: dict[str, Any], ctx: CommandContext) -> CommandResult:
+    desk = ctx.desk
+    if desk is None:
+        return CommandResult(False, "The task list is not available.")
+    try:
+        if command_id == "tasks.add":
+            task = desk.add_task(str(args.get("title") or ""), str(args.get("assignee") or "user"))
+            return CommandResult(True, desk.spoken_added(task), desk_changed=True)
+        if command_id == "tasks.list":
+            assignee = str(args.get("assignee") or "").strip() or None
+            return CommandResult(True, desk.spoken_tasks(assignee))
+        if command_id == "tasks.done":
+            title = str(args.get("title") or "")
+            hits = desk.matching_open(title)
+            if len(hits) > 1:
+                choices = " ".join(desk.spoken_task(task) for task in hits[:4])
+                return CommandResult(False, f"Which task? {choices}")
+            task = desk.complete_task(title)
+            if task is None:
+                return CommandResult(False, "I couldn't find one open task by that name.")
+            return CommandResult(True, f"Done. {desk.spoken_task(task)}", desk_changed=True)
+        title = str(args.get("title") or "")
+        removed = desk.delete_task(title=title)
+        if removed is None:
+            return CommandResult(False, "I couldn't find one task by that name.")
+        return CommandResult(True, f"Removed {desk.spoken_task(removed)}", desk_changed=True)
+    except ValueError as exc:
+        return CommandResult(False, str(exc))
 
 
 async def execute_builtin_command(
@@ -577,6 +652,7 @@ async def execute_builtin_command(
             f"Listening mode is {mode_label}. "
             f"Press space to send is {space_send}. "
             f"Thinking is {thinking}. "
+            f"Companion mode is {normalize_companion_mode(cfg.get('companion_mode'))}. "
             f"Audio feedback chimes are {earcons}."
         )
         return CommandResult(True, spoken, spoken)
@@ -723,6 +799,17 @@ async def execute_builtin_command(
             spoken = f"Thinking {state_txt}."
             return CommandResult(True, spoken, spoken, earcon="learned" if flag else None, config_changed=True)
 
+        if key == "companion_mode":
+            mode = normalize_companion_mode(val, fallback="")
+            if mode not in {"companion", "helpful"} or " ".join(
+                str(val or "").strip().lower().replace("-", " ").replace("_", " ").split()
+            ) not in {"companion", "companion mode", "default", "helpful", "helpful mode"}:
+                return CommandResult(False, "I can use companion mode or helpful mode.")
+            ctx.config.update({"companion_mode": mode})
+            label = "Helpful" if mode == "helpful" else "Companion"
+            spoken = f"{label} mode."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
         if key == "earcons_enabled":
             flag = bool(val)
             ctx.config.update({"earcons_enabled": flag})
@@ -753,6 +840,9 @@ async def execute_builtin_command(
 
         return CommandResult(False, f"Unknown setting {key}.")
 
+    if command_id in {"tasks.add", "tasks.list", "tasks.done", "tasks.delete"}:
+        return _execute_task_command(command_id, args, ctx)
+
     if command_id == "callie.about":
         report = build_about_report(ctx, str(args.get("topic") or ""), "")
         return CommandResult(True, report["spoken"], report["detail"])
@@ -780,6 +870,17 @@ async def execute_builtin_command(
                 f"You have {len(builtin_names)} built-in commands including time, date, system status, "
                 f"volume, media, timers, phone, and voice settings, and no custom commands yet."
             )
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "callie.recent":
+        lookup = ctx.recent_lookup
+        if lookup is None:
+            return CommandResult(False, "I can't see earlier messages from here.")
+        try:
+            index = int(args.get("index") or 1)
+        except (TypeError, ValueError):
+            index = 1
+        spoken = str(lookup(max(1, index)) or "").strip() or "There's nothing earlier in this conversation."
         return CommandResult(True, spoken, spoken)
 
     if command_id == "callie.list_pointers":

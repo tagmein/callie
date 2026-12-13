@@ -22,8 +22,9 @@ from .builtin_commands import (
     execute_builtin_command,
     execute_user_command,
 )
-from .config import ConfigManager, detect_host_os_name
+from .config import ConfigManager, detect_host_os_name, normalize_companion_mode
 from .decision_tree import evaluate_decision_tree, resolve_builtin_command
+from .desk import reply_claims_task_change
 from .llm_client import LLMClient, strip_thinking
 from .about import ABOUT_CALLIE_TOOL, execute_about_callie, needs_about_tool
 from .memory import MEMORY_TOOLS, MemoryStore, execute_memory_tool
@@ -489,7 +490,7 @@ _ALLOWED_SETTING_KEYS = frozenset({
     "tts_speed", "tts_rate", "tts_volume",
     "tts_noise_scale", "tts_noise_w", "tts_sentence_silence",
     "sleep_timeout_sec", "voice_submit_delay_ms", "direct_pointers_in_sleep", "listen_mode", "space_to_send", "earcons_enabled",
-    "thinking_enabled", "open_ui",
+    "thinking_enabled", "companion_mode", "open_ui",
 })
 
 _GREETING_CHECKIN_PHRASES = frozenset({
@@ -547,6 +548,7 @@ class RouteResult:
     config_changed: bool = False
     registry_changed: bool = False
     memories_changed: bool = False
+    desk_changed: bool = False
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -596,6 +598,7 @@ class HybridRouter:
         if self.cmd_ctx.memories is None:
             self.cmd_ctx.memories = self.memories
         self.history: deque[dict[str, Any]] = deque(maxlen=32)
+        self.cmd_ctx.recent_lookup = self.recent_message
         self.story_active = False
         self._story_session: dict[str, Any] | None = None
         self.on_story_event = None
@@ -694,25 +697,11 @@ class HybridRouter:
         name = f"{active.get('model_name', '')} {active.get('id', '')}".lower()
         return "qwen3.5" in name
 
-    def _build_voice_system_prompt(self, utterance: str = "") -> str:
-        if self._uses_compact_voice_prompt():
-            return self._build_compact_voice_system_prompt(utterance)
-        now = dt.datetime.now().astimezone()
-        utc_now = now.astimezone(dt.timezone.utc)
-        tz_name = now.strftime("%Z") or "local"
-        offset = now.strftime("%z")
-        if len(offset) == 5:
-            offset = f"UTC{offset[:3]}:{offset[3:]}"
-        now_str = now.strftime(f"%A, %B %d, %Y at %I:%M %p {tz_name} ({offset})").replace(" 0", " ")
-        utc_str = utc_now.strftime("%A, %B %d, %Y at %I:%M %p UTC").replace(" 0", " ")
+    def _companion_mode(self) -> str:
+        return normalize_companion_mode(self.config.get_value("companion_mode", "companion"))
 
-        memory_context = self._build_memory_context(utterance)
-
+    def _voice_reference_block(self, now_str: str, utc_str: str, memory_context: str) -> str:
         return (
-            f"{VOICE_SYSTEM_PROMPT} "
-            "User messages come from local speech-to-text, which sometimes transcribes your name 'Callie' as phonetic variants like 'Kaylee', 'Kailey', 'Kaly', 'Cali', 'Kali', 'Kelly', 'Collie', or 'Cowley'. "
-            "NEVER correct, question, comment on, or debate how your name was transcribed or spelled — treat any of those variants naturally as addressing you and answer what the user said. "
-            "If the user mentions a transcription misspelling, accept it lightly and move on without arguing. "
             f"Current local date and time: {now_str} (UTC: {utc_str}) — "
             "for reference only; do NOT announce the date or time in greetings unless asked about time, dates, or timezones. "
             "For calendar or world-timezone questions, compute carefully from today's date and UTC time instead of claiming you lack time-zone access. "
@@ -728,47 +717,183 @@ class HybridRouter:
             "Use delete_memory when asked to forget a specific fact, and clear_memories only if the user explicitly asks to delete all memories. "
             "Do NOT save transient small talk, general-knowledge trivia, or temporary cooking ingredients unless explicitly asked to remember them. "
             f"{memory_context} "
+        )
+
+    def _build_voice_system_prompt(self, utterance: str = "") -> str:
+        if self._uses_compact_voice_prompt():
+            return self._build_compact_voice_system_prompt(utterance)
+        now = dt.datetime.now().astimezone()
+        utc_now = now.astimezone(dt.timezone.utc)
+        tz_name = now.strftime("%Z") or "local"
+        offset = now.strftime("%z")
+        if len(offset) == 5:
+            offset = f"UTC{offset[:3]}:{offset[3:]}"
+        now_str = now.strftime(f"%A, %B %d, %Y at %I:%M %p {tz_name} ({offset})").replace(" 0", " ")
+        utc_str = utc_now.strftime("%A, %B %d, %Y at %I:%M %p UTC").replace(" 0", " ")
+        memory_context = self._build_memory_context(utterance)
+        reference = self._voice_reference_block(now_str, utc_str, memory_context)
+        math_line = (
+            "Express numbers and math in plain spoken words without LaTeX or long decimals "
+            "(for example, 'about 113.1' and '36 pi')."
+        )
+        if self._companion_mode() == "helpful":
+            return (
+                f"You are Callie, a local desktop voice companion in helpful mode running on {detect_host_os_name()}. "
+                "Respond in 1 to 3 concise spoken sentences suitable for text-to-speech (up to 4 for a complex explanation). "
+                "Never use markdown formatting, bullet points, numbered lists, asterisks, code blocks, backticks, LaTeX math, or emojis. "
+                "Messy wording is speech-to-text noise, including when your name comes out as Kaylee, Kailey, Kaly, Cali, Kali, Kelly, Collie, or Cowley. "
+                "Do not mention the transcription. "
+                "Answer what is clear, and do not agree with a false claim. "
+                "If you cannot tell what was asked, say so once and stop. "
+                "On banter or venting, answer like a person at the desk. Do not invent facts. "
+                "Never end with a help-desk question. "
+                f"{reference}"
+                f"{math_line}"
+                f"{self._desk_prompt_line()}"
+            )
+        return (
+            f"{VOICE_SYSTEM_PROMPT} "
+            "User messages come from local speech-to-text, which sometimes transcribes your name 'Callie' as phonetic variants like 'Kaylee', 'Kailey', 'Kaly', 'Cali', 'Kali', 'Kelly', 'Collie', or 'Cowley'. "
+            "NEVER correct, question, comment on, or debate how your name was transcribed or spelled — treat any of those variants naturally as addressing you and answer what the user said. "
+            "If the user mentions a transcription misspelling, accept it lightly and move on without arguing. "
+            f"{reference}"
             "Be a genuinely engaging, warm, sharp conversational partner: on casual banter, idioms, small talk, or venting, "
             "respond naturally with warmth, light wit, or empathy like a thoughtful desk companion — never recite stiff corporate disclaimers like 'I do not have access to real-time updates', and never invent fake facts (like claiming Earth has two moons) even when joking. "
             "Never end answers with generic help-desk sign-offs like 'How can I help you?' or 'What would you like me to do?'. "
-            "Express numbers and math in plain spoken words without LaTeX or long decimals (for example, 'about 113.1' and '36 pi')."
+            f"{math_line}"
+            f"{self._desk_prompt_line()}"
         )
+
+    def _desk_prompt_line(self) -> str:
+        desk = getattr(self.cmd_ctx, "desk", None)
+        if desk is None:
+            return ""
+        line = str(desk.prompt_line() or "").strip()
+        rule = "Never say you changed the task list."
+        if line:
+            return f" {line} {rule}"
+        return f" {rule}"
 
     def _build_compact_voice_system_prompt(self, utterance: str = "") -> str:
         now = dt.datetime.now().astimezone()
         tz_name = now.strftime("%Z") or "local"
         now_str = now.strftime(f"%A, %B %d, %Y, %I:%M %p {tz_name}").replace(" 0", " ")
         memory_context = self._build_memory_context(utterance)
-        return (
-            "You are Callie, a warm local voice companion. "
-            "Reply in one to three short spoken sentences. No markdown, lists, code, or emojis. "
-            "Do not end with a help-desk question. "
-            f"Local time: {now_str}. Do not announce the time unless asked. "
-            "You have no internet access. "
-            "Saved memories below are facts you already know. "
-            "Only call a memory tool when the user asks you to remember, change, list, or forget something. "
-            + (
-                "When they do, call update_memory to change a stored fact or save_memory to store a new one. "
-                "Do not say it is saved until that tool returns. "
-                if _classify_memory_intent(utterance) != "none"
-                else ""
-            )
-            + f"{memory_context}"
+        memory_tool_line = (
+            "When they do, call update_memory to change a stored fact or save_memory to store a new one. "
+            "Do not say it is saved until that tool returns. "
+            if _classify_memory_intent(utterance) != "none"
+            else ""
         )
+        if self._companion_mode() == "helpful":
+            lead = (
+                "You are Callie, a local voice companion in helpful mode. "
+                "One to three short spoken sentences. No markdown or lists. "
+                "Messy wording is speech-to-text noise; do not mention it. "
+                "Answer what is clear, and do not agree with a false claim. "
+                "Earlier messages are this conversation. "
+                "If you cannot tell what was asked, say so once and stop. "
+                "No help-desk closer. "
+                f"Local time: {now_str}. Mention it only if asked. "
+                "No internet. Memories below are stored facts. "
+                "Call a memory tool only to remember, change, list, or forget. "
+            )
+        else:
+            lead = (
+                "You are Callie, a warm local voice companion. "
+                "Reply in one to three short spoken sentences. No markdown, lists, code, or emojis. "
+                "Earlier messages are this conversation. "
+                "Do not end with a help-desk question. "
+                f"Local time: {now_str}. Do not announce the time unless asked. "
+                "You have no internet access. "
+                "Saved memories below are facts you already know. "
+                "Only call a memory tool when the user asks you to remember, change, list, or forget something. "
+            )
+        return lead + memory_tool_line + memory_context + self._desk_prompt_line()
 
-    def _select_chat_history(self, utterance: str) -> list[dict[str, Any]]:
-        """Keep atomic multi-turn context (preserving tool calls) and gate 0.6B history to follow-ups."""
+    def _history_turns(self) -> list[list[dict[str, Any]]]:
+        """Group stored messages into turns that start with the user."""
         turns: list[list[dict[str, Any]]] = []
-        current_turn: list[dict[str, Any]] = []
+        current: list[dict[str, Any]] = []
         for msg in self.history:
             if msg.get("role") == "user":
-                if current_turn:
-                    turns.append(current_turn)
-                current_turn = [copy.deepcopy(msg)]
-            elif current_turn:
-                current_turn.append(copy.deepcopy(msg))
-        if current_turn:
-            turns.append(current_turn)
+                if current:
+                    turns.append(current)
+                current = [copy.deepcopy(msg)]
+            elif current:
+                current.append(copy.deepcopy(msg))
+        if current:
+            turns.append(current)
+        return turns
+
+    def _history_token_budget(self) -> int:
+        """How many earlier-turn tokens fit beside the system prompt and the reply."""
+        active = self.config.get_active_model()
+        try:
+            num_ctx = int(active.get("num_ctx") or 4096)
+        except (TypeError, ValueError):
+            num_ctx = 4096
+        generated = 96 if self._uses_compact_voice_prompt() else 384
+        room = max(128, num_ctx - (1100 + generated))
+        if self._uses_compact_voice_prompt():
+            # The whole prompt is re-read on CPU, so short-term memory stays a few turns.
+            return min(room, 480)
+        return room
+
+    @staticmethod
+    def _message_tokens(msg: dict[str, Any]) -> int:
+        content = msg.get("content")
+        text = content if isinstance(content, str) else ""
+        extra = 24 if msg.get("tool_calls") else 0
+        return max(1, (len(text) + extra + 3) // 4)
+
+    def _clip_turn(self, turn: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+        """Keep the newest turn inside the budget by shortening long text."""
+        clipped: list[dict[str, Any]] = []
+        remaining = max(32, budget)
+        for msg in turn:
+            copied = copy.deepcopy(msg)
+            content = copied.get("content")
+            cost = self._message_tokens(copied)
+            if isinstance(content, str) and cost > remaining:
+                keep = max(24, remaining * 4)
+                copied["content"] = content[:keep].rstrip() + "…"
+                cost = self._message_tokens(copied)
+            clipped.append(copied)
+            remaining = max(0, remaining - cost)
+        return clipped
+
+    def recent_message(self, index: int) -> str:
+        """Read one earlier user or assistant message. 1 is the latest."""
+        lines: list[tuple[str, str]] = []
+        for msg in self.history:
+            role = str(msg.get("role") or "")
+            if role not in {"user", "assistant"}:
+                continue
+            text = " ".join(str(msg.get("content") or "").split())
+            if not text:
+                continue
+            if len(text) > 320:
+                text = text[:320].rstrip() + "…"
+            lines.append((role, text))
+        try:
+            steps = int(index)
+        except (TypeError, ValueError):
+            steps = 1
+        if steps < 1:
+            steps = 1
+        if steps > len(lines):
+            if not lines:
+                return "There's nothing earlier in this conversation."
+            noun = "message" if len(lines) == 1 else "messages"
+            return f"I only have {len(lines)} earlier {noun}."
+        role, text = lines[-steps]
+        who = "You" if role == "user" else "I"
+        return f"{steps} back. {who} said: {text}"
+
+    def _select_chat_history(self, utterance: str) -> list[dict[str, Any]]:
+        """Keep whole turns that fit in the context window. The 0.6B model only keeps a follow-up."""
+        turns = self._history_turns()
         if not turns:
             return []
 
@@ -783,19 +908,34 @@ class HybridRouter:
                 return turns[-1]
             return []
 
-        if self._uses_compact_voice_prompt():
-            trimmed: list[dict[str, Any]] = []
-            for turn in turns[-2:]:
-                for msg in turn:
-                    copied = copy.deepcopy(msg)
-                    content = copied.get("content")
-                    if isinstance(content, str) and len(content) > 240:
-                        copied["content"] = content[:240].rstrip() + "…"
-                    trimmed.append(copied)
-            return trimmed
+        compact = self._uses_compact_voice_prompt()
+        if compact:
+            spoken_turns: list[list[dict[str, Any]]] = []
+            for turn in turns:
+                spoken = [
+                    msg for msg in turn
+                    if msg.get("role") in {"user", "assistant"} and str(msg.get("content") or "").strip()
+                ]
+                if spoken:
+                    spoken_turns.append(spoken)
+            turns = spoken_turns
+            if not turns:
+                return []
 
-        selected = turns[-4:]
-        return [msg for turn in selected for msg in turn]
+        budget = self._history_token_budget()
+        chosen: list[list[dict[str, Any]]] = []
+        used = 0
+        for turn in reversed(turns):
+            cost = sum(self._message_tokens(msg) for msg in turn)
+            if not chosen and cost > budget:
+                chosen.append(self._clip_turn(turn, budget))
+                break
+            if chosen and used + cost > budget:
+                break
+            chosen.append(turn)
+            used += cost
+        chosen.reverse()
+        return [msg for turn in chosen for msg in turn]
 
     async def _run_prompt_skill(self, prompt: str) -> str:
         messages = [
@@ -895,7 +1035,7 @@ class HybridRouter:
             "- settings.get (): read current model/voice/settings\n"
             "- callie.list_voices, callie.list_commands, callie.list_pointers, callie.sleep, callie.disconnect\n"
             "Settings keys for update_setting: active_model_id, tts_voice_id, tts_speed, tts_volume, "
-            "tts_noise_scale, tts_noise_w, tts_sentence_silence, sleep_timeout_sec, voice_submit_delay_ms, direct_pointers_in_sleep, listen_mode (live, push_to_talk, or space_to_send), space_to_send, earcons_enabled, thinking_enabled, open_ui.\n"
+            "tts_noise_scale, tts_noise_w, tts_sentence_silence, sleep_timeout_sec, voice_submit_delay_ms, direct_pointers_in_sleep, listen_mode (live, push_to_talk, or space_to_send), space_to_send, earcons_enabled, thinking_enabled, companion_mode (companion or helpful), open_ui.\n"
             f"Available models (active={cfg.get('active_model_id')}): {models_str}\n"
             f"User commands: {json.dumps(user_cmds) if user_cmds else 'none'}\n"
             f"Active pointers: {json.dumps(pointers) if pointers else 'none'}\n"
@@ -906,6 +1046,7 @@ class HybridRouter:
             '- "Open Gmail on my phone" -> {"action":"execute_command","command_id":"phone.open_app","args":{"app":"Gmail"}}\n'
             '- "Tap Compose on my phone" -> {"action":"execute_command","command_id":"phone.tap","args":{"target":"Compose"}}\n'
             '- "Make your voice British" -> {"action":"update_setting","setting_key":"tts_voice_id","setting_value":"british"}\n'
+            '- "Switch to helpful mode" -> {"action":"update_setting","setting_key":"companion_mode","setting_value":"helpful"}\n'
             '- "Whenever I say red alert, lock my computer" -> {"action":"create_pointer","trigger_phrase":"red alert","instruction":"lock my computer","command_id":"desktop.lock_screen"}\n'
             '- "Create a command called morning check that reports time and status" -> {"action":"create_command","command_name":"morning check","command_kind":"composite","command_description":"Report time and status","steps":[{"command_id":"system.get_time"},{"command_id":"system.status"}]}'
         )
@@ -933,6 +1074,10 @@ class HybridRouter:
             return bool(re.search(r"\b(pointer|pointers|sleep)\b", norm))
         if key == "thinking_enabled":
             return bool(re.search(r"\bthinking\b", norm))
+        if key == "companion_mode":
+            text = " ".join(str(val).strip().lower().replace("-", " ").replace("_", " ").split())
+            known = text in {"helpful", "helpful mode", "companion", "companion mode", "default"}
+            return known and bool(re.search(r"\b(?:companion|helpful|mode)\b", norm))
         if key == "listen_mode":
             return bool(re.search(r"\b(live|push|talk|space|send|listening|mode)\b", norm))
         if key == "space_to_send":
@@ -942,7 +1087,7 @@ class HybridRouter:
         if key == "earcons_enabled":
             return bool(re.search(r"\b(earcon|earcons|chime|chimes|feedback|sound)\b", norm))
         if key == "open_ui":
-            return bool(re.search(r"\b(open|show|transcript|memory|memories|model|models|voice|voices|command|commands|setting|settings|window|ui|recognition|speech|stt|mic|microphone|benchmark)\b", norm))
+            return bool(re.search(r"\b(open|show|transcript|memory|memories|model|models|voice|voices|command|commands|setting|settings|window|ui|recognition|speech|stt|mic|microphone|benchmark|profile|task|tasks)\b", norm))
         return False
 
     def _validate_model_decision(self, parsed: dict[str, Any], utterance: str) -> bool:
@@ -1564,6 +1709,7 @@ class HybridRouter:
             ]
             executed_tools: list[dict[str, Any]] = []
             memories_changed = False
+            desk_changed = False
             tool_earcon: str | None = None
             reply = ""
             last_resp = None
@@ -1730,6 +1876,15 @@ class HybridRouter:
                         "Please tell me what you'd like me to remember and I'll store it."
                     )
 
+            if reply_claims_task_change(reply):
+                builtin = resolve_builtin_command(utterance)
+                if builtin is not None and str(builtin[0]).startswith("tasks."):
+                    cmd_res = await execute_builtin_command(builtin[0], builtin[1], self.cmd_ctx)
+                    reply = cmd_res.spoken_text
+                    desk_changed = bool(cmd_res.desk_changed)
+                else:
+                    reply = "I didn't change the list."
+
             elapsed = (time.perf_counter() - t0) * 1000.0
             self._append_history(utterance, reply, tool_calls=executed_tools)
             assert last_resp is not None
@@ -1749,6 +1904,7 @@ class HybridRouter:
                 model_used=last_resp.model_id,
                 earcon=tool_earcon,
                 memories_changed=memories_changed,
+                desk_changed=desk_changed,
                 tool_calls=executed_tools,
             )
         except Exception as exc:
@@ -1774,6 +1930,7 @@ class HybridRouter:
                 state_transition=cmd_res.state_transition,
                 config_changed=cmd_res.config_changed,
                 registry_changed=cmd_res.registry_changed,
+                desk_changed=cmd_res.desk_changed,
             )
 
         if dec.action == "execute_user_command" and dec.user_command:
@@ -1815,6 +1972,7 @@ class HybridRouter:
                     earcon=cmd_res.earcon,
                     state_transition=cmd_res.state_transition,
                     config_changed=cmd_res.config_changed,
+                    desk_changed=cmd_res.desk_changed,
                     registry_changed=True,
                 )
 

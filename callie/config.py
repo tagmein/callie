@@ -70,6 +70,29 @@ _NON_THINKING_NAME_MARKERS = (
 
 LISTEN_MODES = ("live", "push_to_talk", "space_to_send")
 
+COMPANION_MODES: tuple[tuple[str, str], ...] = (
+    ("companion", "Companion"),
+    ("helpful", "Helpful"),
+)
+_COMPANION_MODE_ALIASES = {
+    "companion": "companion",
+    "companion mode": "companion",
+    "default": "companion",
+    "helpful": "helpful",
+    "helpful mode": "helpful",
+}
+
+
+def normalize_companion_mode(value: Any, *, fallback: str = "companion") -> str:
+    """Map a setting value to companion or helpful. Unknown values keep the fallback."""
+    text = " ".join(str(value or "").strip().lower().replace("-", " ").replace("_", " ").split())
+    if text in _COMPANION_MODE_ALIASES:
+        return _COMPANION_MODE_ALIASES[text]
+    fb = " ".join(str(fallback or "").strip().lower().replace("-", " ").replace("_", " ").split())
+    if fb in _COMPANION_MODE_ALIASES:
+        return _COMPANION_MODE_ALIASES[fb]
+    return "companion"
+
 
 def normalize_listen_mode(value: Any, *, space_to_send: bool = False) -> str:
     """Map a setting value to live, push_to_talk, or space_to_send."""
@@ -201,6 +224,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
     "active_model_id": "ollama:qwen3:4b-instruct",
     "thinking_enabled": False,
+    "companion_mode": "companion",
     "providers": [
         {
             "id": "ollama",
@@ -274,6 +298,7 @@ class ConfigManager:
                         space_to_send=bool(merged.get("space_to_send")),
                     )
                     merged["space_to_send"] = merged["listen_mode"] == "space_to_send"
+                    merged["companion_mode"] = normalize_companion_mode(merged.get("companion_mode"))
                     self._data = merged
                 except Exception:
                     self._data = copy.deepcopy(DEFAULT_CONFIG)
@@ -349,6 +374,11 @@ class ConfigManager:
                         value = str(self._data.get("ollama_binary", "") or "")
                 elif key == "listen_mode":
                     value = normalize_listen_mode(value)
+                elif key == "companion_mode":
+                    value = normalize_companion_mode(
+                        value,
+                        fallback=str(self._data.get("companion_mode") or "companion"),
+                    )
                 elif key == "thinking_enabled":
                     value = bool(value)
                     if value:

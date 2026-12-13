@@ -36,6 +36,22 @@ class CallieDesktopApp(Adw.Application):
             None,
         )
         self.add_main_option(
+            "profile",
+            0,
+            GLib.OptionFlags.NONE,
+            GLib.OptionArg.NONE,
+            "Show the Profile tab",
+            None,
+        )
+        self.add_main_option(
+            "tasks",
+            0,
+            GLib.OptionFlags.NONE,
+            GLib.OptionArg.NONE,
+            "Show the Tasks tab",
+            None,
+        )
+        self.add_main_option(
             "memories",
             0,
             GLib.OptionFlags.NONE,
@@ -99,6 +115,10 @@ class CallieDesktopApp(Adw.Application):
             self._show_commands("registry")
         elif opts.contains("memories"):
             self._show_transcript("memories")
+        elif opts.contains("profile"):
+            self._show_transcript("profile")
+        elif opts.contains("tasks"):
+            self._show_transcript("tasks")
         else:
             self._show_transcript("transcript")
         return 0

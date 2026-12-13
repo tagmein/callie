@@ -10,6 +10,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
+from ..config import COMPANION_MODES
 from ..stt_benchmark import BENCHMARK_PROMPTS, STT_PRESETS, detect_matching_preset
 from .ipc import CallieIPCClient
 
@@ -229,6 +230,14 @@ class CommandsSettingsWindow(Adw.Window):
         self._listen_mode_combo.set_model(Gtk.StringList.new(["Live", "Push to Talk", "Space to Send"]))
         self._listen_mode_combo.connect("notify::selected", self._on_setting_changed)
         call_group.add(self._listen_mode_combo)
+
+        self._companion_mode_combo = Adw.ComboRow(
+            title="Companion Mode",
+            subtitle="Companion is the usual voice. Helpful answers what is clear and does not agree with a false claim.",
+        )
+        self._companion_mode_combo.set_model(Gtk.StringList.new([label for _mode_id, label in COMPANION_MODES]))
+        self._companion_mode_combo.connect("notify::selected", self._on_setting_changed)
+        call_group.add(self._companion_mode_combo)
 
         audio_group = Adw.PreferencesGroup(title="Audio Feedback Chimes")
 
@@ -704,6 +713,11 @@ class CommandsSettingsWindow(Adw.Window):
             if mode not in ("live", "push_to_talk", "space_to_send"):
                 mode = "space_to_send" if cfg.get("space_to_send") else "live"
             self._listen_mode_combo.set_selected({"live": 0, "push_to_talk": 1, "space_to_send": 2}[mode])
+            companion = str(cfg.get("companion_mode") or "companion")
+            companion_ids = [mode_id for mode_id, _label in COMPANION_MODES]
+            self._companion_mode_combo.set_selected(
+                companion_ids.index(companion) if companion in companion_ids else 0
+            )
             self._earcons_switch.set_active(bool(cfg.get("earcons_enabled", True)))
 
             self._stt_spectral_switch.set_active(bool(cfg.get("stt_spectral_vad", True)))
@@ -754,6 +768,9 @@ class CommandsSettingsWindow(Adw.Window):
             "listen_mode": ("live", "push_to_talk", "space_to_send")[idx]
             if (idx := int(self._listen_mode_combo.get_selected())) in (0, 1, 2)
             else "live",
+            "companion_mode": COMPANION_MODES[mode_idx][0]
+            if (mode_idx := int(self._companion_mode_combo.get_selected())) in range(len(COMPANION_MODES))
+            else "companion",
             "earcons_enabled": bool(self._earcons_switch.get_active()),
         }
         self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": patch})
