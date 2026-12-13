@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from .config import ConfigManager
+from .config import ConfigManager, model_supports_thinking
 
 _THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
@@ -323,7 +323,7 @@ def _format_messages_openai(messages: list[dict[str, Any]]) -> list[dict[str, An
 class LLMClient:
     """Async client reading active model & provider dynamically per call."""
 
-    def __init__(self, config: ConfigManager, timeout: float = 90.0) -> None:
+    def __init__(self, config: ConfigManager, timeout: float = 150.0) -> None:
         self.config = config
         self.timeout = timeout
 
@@ -363,7 +363,14 @@ class LLMClient:
         base_url = str(provider.get("base_url", "http://127.0.0.1:11434")).rstrip("/")
         api_key = str(provider.get("api_key", "") or "")
         model_name = str(model.get("model_name", "qwen3:4b"))
-        disable_thinking = bool(model.get("disable_thinking", False)) if force_no_think is None else force_no_think
+        supports_thinking = model_supports_thinking(model)
+        if force_no_think is True:
+            use_thinking = False
+        elif force_no_think is False:
+            use_thinking = supports_thinking
+        else:
+            use_thinking = supports_thinking and bool(self.config.get_value("thinking_enabled", False))
+        disable_thinking = not use_thinking
 
         if kind == "ollama":
             raw_text, raw_calls = await self._chat_ollama(
@@ -434,8 +441,7 @@ class LLMClient:
             payload["format"] = json_schema
         elif tools:
             payload["tools"] = tools
-        if disable_thinking:
-            payload["think"] = False
+        payload["think"] = not disable_thinking
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             resp = await client.post(f"{base_url}/api/chat", json=payload)

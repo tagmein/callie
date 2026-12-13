@@ -144,6 +144,11 @@ class CallieTTSEngine:
                 except Exception:
                     self._close_client_locked()
 
+    def preload(self) -> None:
+        """Load the selected Piper voice so the first reply does not wait on disk."""
+        if str(self._voice_id).startswith("piper:"):
+            self._get_piper_voice(self._voice_id)
+
     def _get_piper_voice(self, voice_id: str) -> Any | None:
         if PiperVoice is None:
             return None

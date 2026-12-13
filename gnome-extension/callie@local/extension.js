@@ -25,7 +25,10 @@ class CallieIndicator extends PanelMenu.Button {
         this._modelsSignature = '';
         this._activeVoiceId = '';
         this._voicesSignature = '';
-        this._syncingSpaceSwitch = false;
+        this._listenMode = 'live';
+        this._syncingListenMode = false;
+        this._syncingThinkingSwitch = false;
+        this._thinkingSupported = false;
         this._icons = {
             connected: Gio.FileIcon.new(Gio.File.new_for_path(`${extensionPath}/icons/callie-active.svg`)),
             sleep: Gio.FileIcon.new(Gio.File.new_for_path(`${extensionPath}/icons/callie-idle.svg`)),
@@ -53,15 +56,22 @@ class CallieIndicator extends PanelMenu.Button {
         this._connectItem = new PopupMenu.PopupMenuItem('Start Listening (Connect)');
         this._sleepItem = new PopupMenu.PopupMenuItem('Sleep (Wake on "Callie")');
         this._disconnectItem = new PopupMenu.PopupMenuItem('Stop Listening (Disconnect)');
-        this._spaceToSendItem = new PopupMenu.PopupSwitchMenuItem('Press Space to Send', false);
+        this._liveItem = new PopupMenu.PopupMenuItem('Live');
+        this._pushToTalkItem = new PopupMenu.PopupMenuItem('Push to Talk');
+        this._spaceToSendItem = new PopupMenu.PopupMenuItem('Space to Send');
+        this._thinkingItem = new PopupMenu.PopupSwitchMenuItem('Thinking', false);
+        this._thinkingItem.setSensitive(false);
 
         this._connectItem.connect('activate', () => this._sendRpc({cmd: 'SET_STATE', state: 'connected'}));
         this._sleepItem.connect('activate', () => this._sendRpc({cmd: 'SET_STATE', state: 'sleep'}));
         this._disconnectItem.connect('activate', () => this._sendRpc({cmd: 'SET_STATE', state: 'disconnected'}));
-        this._spaceToSendItem.connect('toggled', (_item, state) => {
-            if (this._syncingSpaceSwitch)
+        this._liveItem.connect('activate', () => this._setListenMode('live'));
+        this._pushToTalkItem.connect('activate', () => this._setListenMode('push_to_talk'));
+        this._spaceToSendItem.connect('activate', () => this._setListenMode('space_to_send'));
+        this._thinkingItem.connect('toggled', (_item, state) => {
+            if (this._syncingThinkingSwitch || !this._thinkingSupported)
                 return;
-            this._sendRpc({cmd: 'UPDATE_CONFIG', patch: {space_to_send: Boolean(state)}});
+            this._sendRpc({cmd: 'UPDATE_CONFIG', patch: {thinking_enabled: Boolean(state)}});
         });
 
         this._modelSubmenu = new PopupMenu.PopupSubMenuMenuItem('Active Model');
@@ -87,7 +97,10 @@ class CallieIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(this._connectItem);
         this.menu.addMenuItem(this._sleepItem);
         this.menu.addMenuItem(this._disconnectItem);
+        this.menu.addMenuItem(this._liveItem);
+        this.menu.addMenuItem(this._pushToTalkItem);
         this.menu.addMenuItem(this._spaceToSendItem);
+        this.menu.addMenuItem(this._thinkingItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this.menu.addMenuItem(this._modelSubmenu);
         this.menu.addMenuItem(this._manageModelsItem);
@@ -109,6 +122,12 @@ class CallieIndicator extends PanelMenu.Button {
 
     _socketPath() {
         return GLib.build_filenamev([GLib.get_user_runtime_dir(), 'callie.sock']);
+    }
+
+    _setListenMode(mode) {
+        if (this._syncingListenMode || mode === this._listenMode)
+            return;
+        this._sendRpc({cmd: 'UPDATE_CONFIG', patch: {listen_mode: mode}});
     }
 
     _launchUi(flag) {
@@ -133,11 +152,22 @@ class CallieIndicator extends PanelMenu.Button {
         this._sleepItem.setSensitive(state !== 'sleep');
         this._disconnectItem.setSensitive(state !== 'disconnected');
 
-        this._syncingSpaceSwitch = true;
+        const listenMode = status.listen_mode || (status.space_to_send ? 'space_to_send' : 'live');
+        this._listenMode = listenMode;
+        this._liveItem.setSensitive(listenMode !== 'live');
+        this._pushToTalkItem.setSensitive(listenMode !== 'push_to_talk');
+        this._spaceToSendItem.setSensitive(listenMode !== 'space_to_send');
+
+        const thinkingSupported = Boolean(status.thinking_supported);
+        const thinkingOn = Boolean(status.thinking_enabled) && thinkingSupported;
+        this._thinkingSupported = thinkingSupported;
+        this._thinkingItem.setSensitive(thinkingSupported);
+        this._thinkingItem.label.text = thinkingSupported ? 'Thinking' : 'Thinking (not on this model)';
+        this._syncingThinkingSwitch = true;
         try {
-            this._spaceToSendItem.setToggleState(Boolean(status.space_to_send));
+            this._thinkingItem.setToggleState(thinkingOn);
         } finally {
-            this._syncingSpaceSwitch = false;
+            this._syncingThinkingSwitch = false;
         }
 
         let statusText = 'Callie: Disconnected';
@@ -145,21 +175,22 @@ class CallieIndicator extends PanelMenu.Button {
             const rem = status.sleep_remaining_sec;
             const proc = status.processing_state;
             const hasDraft = Boolean(status.has_pending_voice_draft);
-            const spaceMode = Boolean(status.space_to_send);
+            const holding = Boolean(status.ptt_holding);
+            const modeLabel = listenMode === 'push_to_talk'
+                ? 'Push to Talk'
+                : (listenMode === 'space_to_send' ? 'Space-to-Send' : 'Live');
             if (proc === 'speaking')
                 statusText = 'Callie: Connected · Speaking';
             else if (proc === 'thinking')
                 statusText = 'Callie: Connected · Thinking…';
+            else if (holding)
+                statusText = 'Callie: Connected · Push to Talk · recording';
             else if (hasDraft)
                 statusText = 'Callie: Connected · Draft ready (Space)';
             else if (typeof rem === 'number' && rem >= 0)
-                statusText = spaceMode
-                    ? `Callie: Connected · Space-to-Send · sleep in ${Math.ceil(rem)}s`
-                    : `Callie: Connected · sleep in ${Math.ceil(rem)}s`;
+                statusText = `Callie: Connected · ${modeLabel} · sleep in ${Math.ceil(rem)}s`;
             else
-                statusText = spaceMode
-                    ? 'Callie: Connected · Space-to-Send'
-                    : 'Callie: Connected (On-Call)';
+                statusText = `Callie: Connected · ${modeLabel}`;
         } else if (state === 'sleep') {
             statusText = 'Callie: Sleep · Say "Callie" or "Kaly"';
         }

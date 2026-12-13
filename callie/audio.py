@@ -539,14 +539,18 @@ class VoiceActivityDetector:
                 self._pre_roll.append(frame)
                 return VADFrameResult(level=level, is_voiced=False, speech_rms=energy, flatness=flatness)
 
-        # Deadlock-proof rolling floor recovery if ambient noise jumps upward while capturing
+        # If the room gets noisier, raise the floor. Keep a real sentence instead of deleting it.
+        recovered_audio = None
         if self._frame_counter % 25 == 0 and len(self._recent_speech_rms) >= 40:
             p20 = float(np.percentile(self._recent_speech_rms, 20))
             med_flat = float(np.median(self._recent_flatness))
             if med_flat > 0.40 and p20 > self.noise_floor * 1.15:
                 self.noise_floor = min(0.12, 0.5 * self.noise_floor + 0.5 * p20)
                 if self._in_speech and med_flat > 0.44:
-                    self.reset_speech_buffer()
+                    if self._voiced_count >= self.min_voiced_frames:
+                        recovered_audio = self.pop_active_utterance(force=True)
+                    else:
+                        self.reset_speech_buffer()
             elif not self.cfg.spectral_vad and len(self._speech_frames) >= 200 and p20 > self.noise_floor * 1.10:
                 self.noise_floor = min(0.12, 0.7 * self.noise_floor + 0.3 * p20)
 
@@ -587,6 +591,7 @@ class VoiceActivityDetector:
                 is_voiced=is_onset,
                 speech_rms=energy,
                 flatness=flatness,
+                utterance_audio=recovered_audio,
             )
 
         self._speech_frames.append(frame)
@@ -607,6 +612,8 @@ class VoiceActivityDetector:
 
         if self._silence_count >= self.silence_end_frames or len(self._speech_frames) >= self.max_utterance_frames:
             utterance_audio = self.pop_active_utterance(force=False)
+        elif recovered_audio is not None:
+            utterance_audio = recovered_audio
 
         return VADFrameResult(
             level=level,
@@ -640,8 +647,10 @@ class PipeWireAudioPipeline:
         self._partial_task: asyncio.Task | None = None
         self._utterance_queue: asyncio.Queue[np.ndarray] | None = None
         self._utterance_worker_task: asyncio.Task | None = None
+        self._finals_waiting: int = 0
         self._running = False
         self._gated_until: float = 0.0
+        self.vad_enabled = True
 
         # Raw capture tap used by mic calibration and benchmark recording
         self._raw_capturing: bool = False
@@ -704,6 +713,10 @@ class PipeWireAudioPipeline:
     def discard_active_utterance(self) -> None:
         """Clear any in-progress speech frames without emitting an utterance."""
         self.vad.discard_active_utterance()
+
+    def is_hearing_speech(self) -> bool:
+        """True while the VAD is inside a not-yet-finished utterance."""
+        return bool(self.vad._in_speech)
 
     def pop_active_utterance(self) -> np.ndarray | None:
         """Extract and reset the currently buffered speech utterance, if long enough."""
@@ -798,6 +811,8 @@ class PipeWireAudioPipeline:
                         await self.on_utterance(audio)
                     except Exception as exc:
                         log.error("Utterance callback error: %s", exc)
+                    finally:
+                        self._finals_waiting = max(0, self._finals_waiting - 1)
         except asyncio.CancelledError:
             return
 
@@ -807,15 +822,17 @@ class PipeWireAudioPipeline:
         if self._utterance_queue.full():
             try:
                 self._utterance_queue.get_nowait()
+                self._finals_waiting = max(0, self._finals_waiting - 1)
             except asyncio.QueueEmpty:
                 pass
         try:
             self._utterance_queue.put_nowait(audio)
+            self._finals_waiting += 1
         except asyncio.QueueFull:
             pass
 
     def _dispatch_partial(self, partial_audio: np.ndarray) -> None:
-        if not self.on_partial or self._raw_capturing:
+        if not self.on_partial or self._raw_capturing or self._finals_waiting:
             return
         if self._partial_task is not None and not self._partial_task.done():
             return
@@ -857,8 +874,16 @@ class PipeWireAudioPipeline:
                     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                     level_tick += 1
 
-                    # Raw benchmark/calibration capture mode bypasses VAD & command triggering
+                    # Raw benchmark/calibration/push-to-talk capture bypasses VAD.
                     if self._raw_capturing:
+                        now = time.monotonic()
+                        tts_active = bool(self.is_tts_speaking and self.is_tts_speaking())
+                        if tts_active or now < self._gated_until:
+                            if tts_active:
+                                self._gated_until = max(self._gated_until, now + 0.30)
+                            if self.on_level and level_tick % 3 == 0:
+                                await self.on_level(0.0)
+                            continue
                         self._raw_frames.append(samples)
                         if self.on_level and level_tick % 3 == 0:
                             raw_rms = float(np.sqrt(np.mean(samples * samples)))
@@ -869,6 +894,13 @@ class PipeWireAudioPipeline:
                             clip = self.stop_raw_capture()
                             if cb is not None:
                                 asyncio.create_task(cb(clip))
+                        continue
+
+                    if not self.vad_enabled:
+                        if self.on_level and level_tick % 3 == 0:
+                            raw_rms = float(np.sqrt(np.mean(samples * samples)))
+                            lvl = min(1.0, max(0.0, math.log10(1.0 + raw_rms * 45.0) / 1.65))
+                            await self.on_level(lvl)
                         continue
 
                     # Duplex echo gate: ignore mic frames during TTS or earcon decay

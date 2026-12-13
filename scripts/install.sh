@@ -31,11 +31,13 @@ Categories=Utility;AudioVideo;
 EOF
 
 echo "2. Installing and starting user systemd services..."
-cp "${PROJECT_DIR}/systemd/callie-ollama.service" "${SYSTEMD_USER_DIR}/callie-ollama.service"
-python3 -B - "${PROJECT_DIR}/systemd/callied.service" "${SYSTEMD_USER_DIR}/callied.service" "${PROJECT_DIR}" <<'PY'
+python3 -B - "${PROJECT_DIR}" "${SYSTEMD_USER_DIR}" <<'PY'
 import pathlib, sys
-src, dst, proj = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-dst.write_text(src.read_text(encoding="utf-8").replace("@PROJECT_DIR@", proj), encoding="utf-8")
+proj, dest_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+for name in ("callie-ollama.service", "callied.service"):
+    src = proj / "systemd" / name
+    dst = dest_dir / name
+    dst.write_text(src.read_text(encoding="utf-8").replace("@PROJECT_DIR@", str(proj)), encoding="utf-8")
 PY
 systemctl --user daemon-reload
 systemctl --user enable --now callie-ollama.service

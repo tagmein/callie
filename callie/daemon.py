@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import time
 from collections import deque
@@ -16,14 +17,16 @@ from typing import Any
 
 import numpy as np
 
-from .audio import AudioSTTConfig, PipeWireAudioPipeline, analyze_audio_clip, measure_ambient_noise
+from .audio import SAMPLE_RATE, AudioSTTConfig, PipeWireAudioPipeline, analyze_audio_clip, measure_ambient_noise
 from .builtin_commands import BUILTIN_COMMANDS, CommandContext, TimerManager
-from .config import ConfigManager, default_socket_path
+from .config import ConfigManager, default_socket_path, model_supports_thinking
 from .earcons import EarconPlayer
 from .llm_client import LLMClient
 from .memory import MemoryStore
+from .ollama_binary import resolve_ollama_binary
 from .registry import RegistryStore
 from .router import HybridRouter, RouteResult
+from .story import is_story_stop_phrase
 from .stt import DEFAULT_STT_PROMPT, STTConfig, WhisperSTT
 from .stt_benchmark import (
     BENCHMARK_PROMPTS,
@@ -38,7 +41,7 @@ from .stt_benchmark import (
 )
 from .tts import CallieTTSEngine
 from .voices import download_piper_voice, get_voice_entry, list_voices_with_status, resolve_voice_hint
-from .wake import detect_wake
+from .wake import detect_wake, greeting_without_command
 
 logging.basicConfig(
     level=logging.INFO,
@@ -47,6 +50,9 @@ logging.basicConfig(
 log = logging.getLogger("callie.daemon")
 
 VALID_STATES = ("disconnected", "sleep", "connected")
+# After an automatic sleep, the next thing you say still counts. An explicit
+# "go to sleep" does not get this window.
+_SLEEP_FOLLOWUP_SEC = 180.0
 
 
 class CallieDaemon:
@@ -72,6 +78,11 @@ class CallieDaemon:
         self._server: asyncio.AbstractServer | None = None
         self._subscribers: set[asyncio.StreamWriter] = set()
         self._transcript_history: deque[dict[str, Any]] = deque(maxlen=150)
+        self._transcript_seq = 0
+        self._pending_output_id: str | None = None
+        self._turn_committed = False
+        self._healed_ids: set[str] = set()
+        self._heal_task: asyncio.Task | None = None
 
         self.call_state: str = str(self.config.get_value("initial_call_state", "disconnected"))
         if self.call_state not in VALID_STATES:
@@ -80,9 +91,17 @@ class CallieDaemon:
 
         self._last_activity_mono: float = time.monotonic()
         self._sleep_timer_task: asyncio.Task | None = None
+        self._sleep_reason: str = ""
+        self._sleep_entered_mono: float = 0.0
+        self._last_partial_text: str = ""
         self._utterance_lock = asyncio.Lock()
         self._stt_lock = asyncio.Lock()
+        self._story_cancel = asyncio.Event()
         self._pending_voice_chunks: list[str] = []
+        self._submit_hold = ""
+        self._submit_hold_task: asyncio.Task | None = None
+        self._ptt_active = False
+        self._ptt_lock = asyncio.Lock()
         self._partial_busy = False
 
         self.timer_manager = TimerManager()
@@ -125,6 +144,7 @@ class CallieDaemon:
             notify_callback=self._on_timer_fired,
             open_ui_callback=self._open_ui,
             timer_manager=self.timer_manager,
+            runtime_facts=self._about_runtime_facts,
         )
         self.router = HybridRouter(
             config=self.config,
@@ -133,6 +153,8 @@ class CallieDaemon:
             cmd_ctx=self.cmd_ctx,
             memories=self.memories,
         )
+        self.router.on_generation_pending = self._announce_generation
+        self._load_persisted_conversation()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -154,6 +176,9 @@ class CallieDaemon:
         os.chmod(self.socket_path, 0o600)
         log.info("Callie daemon listening on %s (initial state=%s)", self.socket_path, self.call_state)
 
+        if self.enable_tts:
+            asyncio.create_task(asyncio.to_thread(self.tts.preload), name="callie-preload-tts")
+
         if self.call_state in ("connected", "sleep"):
             await self.set_call_state(self.call_state, reason="startup")
 
@@ -161,6 +186,13 @@ class CallieDaemon:
         if self._sleep_timer_task:
             self._sleep_timer_task.cancel()
             self._sleep_timer_task = None
+        if self._submit_hold_task:
+            self._submit_hold_task.cancel()
+            self._submit_hold_task = None
+        if self._heal_task:
+            self._heal_task.cancel()
+            self._heal_task = None
+        self._ptt_active = False
         self.timer_manager.cancel_all()
         await self.audio.stop()
         self.tts.stop()
@@ -185,11 +217,29 @@ class CallieDaemon:
     # Tri-State Machine & 30s Auto-Sleep Timer
     # ------------------------------------------------------------------
 
+    def _about_runtime_facts(self) -> dict[str, Any]:
+        return {
+            "call_state": self.call_state,
+            "processing_state": self.processing_state,
+        }
+
+    def _sleep_followup_open(self) -> bool:
+        """True when automatic sleep should still accept the next sentence."""
+        if self.call_state != "sleep" or self._sleep_reason != "inactivity_timeout":
+            return False
+        return (time.monotonic() - self._sleep_entered_mono) <= _SLEEP_FOLLOWUP_SEC
+
     def _sleep_remaining(self) -> float | None:
         if self.call_state != "connected":
             return None
         timeout = float(self.config.get_value("sleep_timeout_sec", 30))
-        if self.processing_state != "idle" or self._pending_voice_chunks:
+        if (
+            self.processing_state != "idle"
+            or self._pending_voice_chunks
+            or self._ptt_active
+            or self._stt_lock.locked()
+            or self.audio.is_hearing_speech()
+        ):
             return timeout
         elapsed = time.monotonic() - self._last_activity_mono
         return max(0.0, timeout - elapsed)
@@ -206,7 +256,13 @@ class CallieDaemon:
         try:
             while self.call_state == "connected":
                 timeout = float(self.config.get_value("sleep_timeout_sec", 30))
-                if self.processing_state != "idle" or self._pending_voice_chunks:
+                if (
+                    self.processing_state != "idle"
+                    or self._pending_voice_chunks
+                    or self._ptt_active
+                    or self._stt_lock.locked()
+                    or self.audio.is_hearing_speech()
+                ):
                     await asyncio.sleep(min(0.5, timeout / 4.0))
                     self._last_activity_mono = time.monotonic()
                     continue
@@ -224,7 +280,14 @@ class CallieDaemon:
         if new_state not in VALID_STATES:
             raise ValueError(f"Invalid call_state: {new_state}")
         prev = self.call_state
+        if new_state != "connected" and self._ptt_active:
+            await self.cancel_push_to_talk()
         self.call_state = new_state
+        if new_state == "sleep":
+            self._sleep_reason = reason
+            self._sleep_entered_mono = time.monotonic()
+        elif new_state == "connected":
+            self._sleep_reason = ""
 
         if new_state == "disconnected":
             if self._sleep_timer_task:
@@ -291,10 +354,22 @@ class CallieDaemon:
             return f"{DEFAULT_STT_PROMPT} Voice triggers: {', '.join(triggers)}."
         return DEFAULT_STT_PROMPT
 
+    def _listen_mode(self) -> str:
+        mode = str(self.config.get_value("listen_mode", "") or "").strip().lower()
+        if mode in ("live", "push_to_talk", "space_to_send"):
+            return mode
+        return "space_to_send" if bool(self.config.get_value("space_to_send", False)) else "live"
+
+    def _is_space_to_send(self) -> bool:
+        return self._listen_mode() == "space_to_send"
+
     async def _on_partial_audio(self, audio: np.ndarray) -> None:
+        if self._listen_mode() == "push_to_talk":
+            return
         if (
             self._partial_busy
             or self.call_state != "connected"
+            or self.audio._finals_waiting
             or self._stt_lock.locked()
             or self.audio.is_raw_capturing
             or self._benchmark_running
@@ -310,6 +385,7 @@ class CallieDaemon:
                 )
             text = await asyncio.to_thread(self.stt.transcribe, audio, self._build_stt_prompt())
             if text:
+                self._last_partial_text = text.strip()
                 await self._broadcast("transcript_partial", {"text": text})
         except Exception as exc:
             log.debug("Partial STT skipped: %s", exc)
@@ -350,6 +426,8 @@ class CallieDaemon:
         }
 
     async def _on_utterance_audio(self, audio: np.ndarray) -> None:
+        if self._listen_mode() == "push_to_talk":
+            return
         if self.call_state == "disconnected" or self.audio.is_raw_capturing or self._benchmark_running:
             return
         async with self._stt_lock:
@@ -361,16 +439,32 @@ class CallieDaemon:
                         noise_floor=self.audio.get_noise_floor(),
                         noise_psd=self.audio.get_noise_psd(),
                     )
-                text = await asyncio.to_thread(self.stt.transcribe, audio, self._build_stt_prompt())
+                result = await asyncio.to_thread(self.stt.transcribe_result, audio, self._build_stt_prompt())
             except Exception as exc:
                 log.error("STT failure: %s", exc)
                 return
 
+            text = (result.text or "").strip()
+            partial = self._last_partial_text.strip()
+            self._last_partial_text = ""
+            if not text and partial:
+                log.info(
+                    "Final transcript empty (%s); sending the live partial %r",
+                    result.rejected_reason or "empty",
+                    partial,
+                )
+                text = partial
             if not text:
+                log.info(
+                    "Dropped mic utterance (%s) raw=%r conf=%s",
+                    result.rejected_reason or "empty",
+                    (result.raw_text or "")[:160],
+                    None if result.confidence is None else round(float(result.confidence), 2),
+                )
                 await self._broadcast("transcript_partial", {"text": ""})
                 return
 
-            if self.call_state == "connected" and bool(self.config.get_value("space_to_send", False)):
+            if self.call_state == "connected" and self._is_space_to_send():
                 cleaned = text.strip()
                 if not cleaned:
                     await self._broadcast("transcript_partial", {"text": ""})
@@ -378,18 +472,66 @@ class CallieDaemon:
                 if not self._pending_voice_chunks:
                     extra_wakes = list(self.config.get_value("wake_words", ["callie", "kaly"]))
                     wake = detect_wake(cleaned, extra_wake_words=extra_wakes)
-                    if wake.matched:
-                        if not wake.remainder:
+                if wake.matched:
+                    if not wake.remainder:
+                        greeting = greeting_without_command(cleaned, extra_wake_words=extra_wakes)
+                        if not greeting:
                             self._reset_activity_timer()
                             self.earcons.play("wake")
                             await self._emit_input(cleaned, "Wake refresh")
                             await self._broadcast("transcript_partial", {"text": ""})
                             return
+                        cleaned = greeting
+                    else:
                         cleaned = wake.remainder
                 await self._stage_voice_chunk(cleaned)
                 return
 
-        await self.process_utterance(text, source="mic", bypass_wake=False, speak=self.enable_tts)
+        if self.router.story_active and is_story_stop_phrase(text):
+            self._story_cancel.set()
+            await self._emit_input(text, "Stop story")
+            await self._broadcast("transcript_partial", {"text": ""})
+            return
+
+        await self._hold_mic_utterance(text)
+
+    def _voice_submit_delay_ms(self) -> int:
+        try:
+            return max(0, min(5000, int(round(float(self.config.get_value("voice_submit_delay_ms", 0) or 0)))))
+        except (TypeError, ValueError):
+            return 0
+
+    async def _hold_mic_utterance(self, text: str) -> None:
+        """Wait voice_submit_delay_ms after listening, joining a follow-on phrase into one send."""
+        delay_ms = self._voice_submit_delay_ms()
+        cleaned = (text or "").strip()
+        if delay_ms <= 0 or not cleaned:
+            if cleaned:
+                await self.process_utterance(cleaned, source="mic", bypass_wake=False, speak=self.enable_tts)
+            return
+        self._submit_hold = f"{self._submit_hold} {cleaned}".strip()
+        await self._broadcast("transcript_partial", {"text": self._submit_hold})
+        if self._submit_hold_task is not None and not self._submit_hold_task.done():
+            self._submit_hold_task.cancel()
+        self._submit_hold_task = asyncio.create_task(self._flush_submit_hold(delay_ms))
+
+    async def _flush_submit_hold(self, delay_ms: int) -> None:
+        try:
+            while True:
+                await asyncio.sleep(delay_ms / 1000.0)
+                if self.audio.is_hearing_speech():
+                    continue
+                break
+        except asyncio.CancelledError:
+            return
+        if self._submit_hold_task is not asyncio.current_task():
+            return
+        text = self._submit_hold.strip()
+        self._submit_hold = ""
+        self._submit_hold_task = None
+        await self._broadcast("transcript_partial", {"text": ""})
+        if text:
+            await self.process_utterance(text, source="mic", bypass_wake=False, speak=self.enable_tts)
 
     async def _on_timer_fired(self, label: str) -> None:
         self.earcons.play("timer")
@@ -411,8 +553,56 @@ class CallieDaemon:
     def _sync_stt_and_audio_config(self) -> None:
         cfg = self.config.get()
         self.audio.configure(AudioSTTConfig.from_config_dict(cfg))
+        ptt = self._listen_mode() == "push_to_talk"
+        self.audio.vad_enabled = not ptt
+        if ptt:
+            self.audio.discard_active_utterance()
         if hasattr(self.stt, "configure"):
             self.stt.configure(STTConfig.from_config_dict(cfg))
+
+    def _running_user_unit_exe(self, unit: str) -> str:
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            pid = (proc.stdout or "").strip()
+            if not pid or pid == "0":
+                return ""
+            return os.path.realpath(f"/proc/{pid}/exe")
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    async def _restart_ollama_service_if_needed(self, previous: str) -> None:
+        """Restart callie-ollama only when the selected binary is not the one already serving."""
+        current = str(self.config.get_value("ollama_binary", "") or "")
+        if current == previous:
+            return
+
+        def _target() -> str:
+            return os.path.realpath(resolve_ollama_binary(current))
+
+        new_path, running = await asyncio.gather(
+            asyncio.to_thread(_target),
+            asyncio.to_thread(self._running_user_unit_exe, "callie-ollama.service"),
+        )
+        if running == new_path:
+            return
+        log.info("Restarting callie-ollama to serve %s", new_path)
+        proc = await asyncio.create_subprocess_exec(
+            "systemctl",
+            "--user",
+            "restart",
+            "callie-ollama.service",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _stdout, err = await proc.communicate()
+        if proc.returncode != 0:
+            log.warning("Could not restart callie-ollama: %s", (err or b"").decode("utf-8", "replace").strip())
 
     def _open_ui(self, view: str) -> None:
         ui_bin = Path.home() / ".local" / "bin" / "callie-ui"
@@ -451,7 +641,7 @@ class CallieDaemon:
             if self.call_state == "disconnected" and bypass_wake:
                 await self.set_call_state("connected", reason="text_input")
 
-            should_stage = bool(self.config.get_value("space_to_send", False)) and source == "mic" and not force_send
+            should_stage = self._is_space_to_send() and source == "mic" and not force_send
 
             extra_wakes = list(self.config.get_value("wake_words", ["callie", "kaly"]))
             wake = detect_wake(cleaned, extra_wake_words=extra_wakes)
@@ -461,9 +651,13 @@ class CallieDaemon:
                     await self._emit_input(cleaned, f"Wake ({wake.wake_token})")
                     await self.set_call_state("connected", reason="wake")
                     if not wake.remainder:
-                        # Wake-only ("Callie") -> chime played, stay connected listening for next phrase
-                        return {"ok": True, "woke": True, "call_state": self.call_state}
-                    cleaned = wake.remainder
+                        greeting = greeting_without_command(cleaned, extra_wake_words=extra_wakes)
+                        if not greeting:
+                            # Wake-only ("Callie") -> chime played, stay connected listening for next phrase
+                            return {"ok": True, "woke": True, "call_state": self.call_state}
+                        cleaned = greeting
+                    else:
+                        cleaned = wake.remainder
                     if should_stage:
                         res = await self._stage_voice_chunk(cleaned)
                         res["woke"] = True
@@ -475,17 +669,29 @@ class CallieDaemon:
                         if ptr_match is not None:
                             await self._emit_input(cleaned, f"Sleep Direct Pointer ({ptr_match.pointer['trigger']})")
                             return await self._execute_and_respond(cleaned, speak=speak, play_processing=True)
-                    log.debug("Ignored non-wake utterance in Sleep state: %r", cleaned)
+                    if self._sleep_followup_open():
+                        log.info("Continuing conversation after inactivity sleep: %r", cleaned)
+                        await self.set_call_state("connected", reason="followup")
+                        await self._emit_input(cleaned, "Input Audio")
+                        if should_stage:
+                            return await self._stage_voice_chunk(cleaned)
+                        return await self._execute_and_respond(cleaned, speak=speak, play_processing=True)
+                    log.info("Ignored speech while asleep: %r", cleaned)
+                    await self._emit_input(cleaned, "Asleep — say Callie")
                     return {"ok": True, "ignored": True, "reason": "sleep_no_wake", "text": cleaned}
             else:
                 # Already connected (or bypass_wake): strip optional leading wake word cleanly
                 if wake.matched and not force_send and not (should_stage and self._pending_voice_chunks):
                     if not wake.remainder:
-                        self._reset_activity_timer()
-                        self.earcons.play("wake")
-                        await self._emit_input(cleaned, "Wake refresh")
-                        return {"ok": True, "woke": True, "call_state": self.call_state}
-                    cleaned = wake.remainder
+                        greeting = greeting_without_command(cleaned, extra_wake_words=extra_wakes)
+                        if not greeting:
+                            self._reset_activity_timer()
+                            self.earcons.play("wake")
+                            await self._emit_input(cleaned, "Wake refresh")
+                            return {"ok": True, "woke": True, "call_state": self.call_state}
+                        cleaned = greeting
+                    else:
+                        cleaned = wake.remainder
 
                 if should_stage:
                     return await self._stage_voice_chunk(cleaned)
@@ -560,6 +766,85 @@ class CallieDaemon:
         await self._broadcast("status", status)
         return {"ok": True, "discarded": had_draft, "status": status}
 
+    async def begin_push_to_talk(self) -> dict[str, Any]:
+        """Record only while Space is held. Ambient VAD audio is not used."""
+        if self._listen_mode() != "push_to_talk":
+            return {"ok": False, "error": "Push to talk is not the listening mode", "status": self.get_status_snapshot()}
+        if self.call_state != "connected":
+            return {"ok": False, "error": "Not connected", "status": self.get_status_snapshot()}
+        if self.processing_state != "idle":
+            return {"ok": False, "error": "Busy", "status": self.get_status_snapshot()}
+        async with self._ptt_lock:
+            if self._ptt_active:
+                status = self.get_status_snapshot()
+                return {"ok": True, "holding": True, "status": status}
+            self.audio.discard_active_utterance()
+            self._ptt_active = True
+            self._reset_activity_timer()
+            self.audio.start_raw_capture(max_sec=30.0, on_complete=self._on_ptt_capture_complete)
+        status = self.get_status_snapshot()
+        await self._broadcast("status", status)
+        return {"ok": True, "holding": True, "status": status}
+
+    async def end_push_to_talk(self, speak: bool | None = None) -> dict[str, Any]:
+        """Stop the held recording and send only that clip."""
+        should_speak = self.enable_tts if speak is None else bool(speak)
+        async with self._ptt_lock:
+            if not self._ptt_active:
+                return {"ok": True, "ignored": True, "status": self.get_status_snapshot()}
+            if not self.audio.is_raw_capturing:
+                return {"ok": True, "ignored": True, "status": self.get_status_snapshot()}
+            clip = self.audio.stop_raw_capture()
+            self._ptt_active = False
+        return await self._submit_ptt_clip(clip, speak=should_speak)
+
+    async def cancel_push_to_talk(self) -> dict[str, Any]:
+        """Drop a held recording without transcribing it."""
+        async with self._ptt_lock:
+            if self._ptt_active and self.audio.is_raw_capturing:
+                self.audio.stop_raw_capture()
+            self._ptt_active = False
+        status = self.get_status_snapshot()
+        await self._broadcast("status", status)
+        return {"ok": True, "cancelled": True, "status": status}
+
+    async def _on_ptt_capture_complete(self, clip: np.ndarray) -> None:
+        async with self._ptt_lock:
+            if not self._ptt_active:
+                return
+            self._ptt_active = False
+        await self._submit_ptt_clip(clip, speak=self.enable_tts)
+
+    async def _submit_ptt_clip(self, clip: np.ndarray, speak: bool) -> dict[str, Any]:
+        await self._broadcast("status", self.get_status_snapshot())
+        if clip is None or int(clip.size) < int(SAMPLE_RATE * 0.25):
+            return {"ok": True, "ignored": True, "reason": "too_short", "status": self.get_status_snapshot()}
+        async with self._stt_lock:
+            try:
+                if hasattr(self.stt, "update_noise_context"):
+                    self.stt.update_noise_context(
+                        noise_floor=self.audio.get_noise_floor(),
+                        noise_psd=self.audio.get_noise_psd(),
+                    )
+                result = await asyncio.to_thread(self.stt.transcribe_result, clip, self._build_stt_prompt())
+            except Exception as exc:
+                log.error("Push-to-talk STT failure: %s", exc)
+                status = self.get_status_snapshot()
+                await self._broadcast("status", status)
+                return {"ok": False, "error": str(exc), "status": status}
+        text = (result.text or "").strip()
+        if not text:
+            await self._broadcast("transcript_partial", {"text": ""})
+            return {"ok": True, "ignored": True, "reason": "empty", "status": self.get_status_snapshot()}
+        if self.router.story_active and is_story_stop_phrase(text):
+            self._story_cancel.set()
+            await self._emit_input(text, "Stop story")
+            await self._broadcast("transcript_partial", {"text": ""})
+            return {"ok": True, "stopped_story": True, "status": self.get_status_snapshot()}
+        res = await self.process_utterance(text, source="mic", bypass_wake=False, speak=speak)
+        res["status"] = self.get_status_snapshot()
+        return res
+
     async def _execute_and_respond(
         self,
         utterance: str,
@@ -567,53 +852,105 @@ class CallieDaemon:
         play_processing: bool,
     ) -> dict[str, Any]:
         self.processing_state = "thinking"
+        self._turn_committed = False
+        self._mark_expects_reply(utterance)
         self._reset_activity_timer()
         await self._broadcast("status", self.get_status_snapshot())
 
         if play_processing:
             self.earcons.play("processing")
 
+        result: RouteResult | None = None
         try:
-            result: RouteResult = await self.router.route(utterance)
+            self._story_cancel.clear()
+
+            async def _on_story_event(kind: str, text: str, meta: str) -> None:
+                if kind == "tool":
+                    await self._emit_tool(text, meta)
+                    return
+                await self._emit_output(text, meta)
+                if speak and self.enable_tts and text:
+                    self.processing_state = "speaking"
+                    await self._broadcast("status", self.get_status_snapshot())
+                    await asyncio.to_thread(self.tts.speak_blocking, text)
+                    self.processing_state = "thinking"
+                    self._reset_activity_timer()
+                    await self._broadcast("status", self.get_status_snapshot())
+
+            self.router.on_story_event = _on_story_event
+            self.router.story_should_stop = self._story_cancel.is_set
+            try:
+                for attempt in range(2):
+                    try:
+                        result = await self.router.route(utterance)
+                    except Exception as exc:
+                        log.warning("Model generation failed: %s", exc)
+                        elapsed = 0.0
+                        msg = f"Model generation failed ({exc.__class__.__name__})."
+                        result = RouteResult(msg, f"{msg}\n[{exc}]", "error", "llm_error", elapsed, earcon="error")
+                    if (
+                        result.tier != "error"
+                        or self._turn_committed
+                        or result.tool_calls
+                        or result.memories_changed
+                        or attempt == 1
+                    ):
+                        break
+                    log.info("Retrying model generation for %r", utterance)
+            finally:
+                self.router.on_story_event = None
+                self.router.story_should_stop = None
+            self._save_chat_history()
+
+            if result.earcon:
+                self.earcons.play(result.earcon)
+
+            if result.config_changed:
+                self.earcons.set_enabled(bool(self.config.get_value("earcons_enabled", True)))
+                self._sync_tts_config()
+                self._sync_stt_and_audio_config()
+                if self._listen_mode() != "push_to_talk" and self._ptt_active:
+                    await self.cancel_push_to_talk()
+                if not self._is_space_to_send() and self._pending_voice_chunks:
+                    await self._clear_pending_voice_draft(broadcast=True)
+                    self._reset_activity_timer()
+                await self._broadcast("config_updated", self.config.public_snapshot())
+
+            if result.registry_changed:
+                await self._broadcast("registry_updated", self._registry_payload())
+
+            story_live = bool((result.extra or {}).get("story_live"))
+            story_spoke = bool((result.extra or {}).get("story_spoke"))
+            # Parts already went out live. If none did, still publish the final
+            # line so the Generating placeholder is not left for the next turn.
+            skip_final = story_live and story_spoke
+            if not story_live:
+                for tc in result.tool_calls:
+                    if tc.get("display"):
+                        await self._emit_tool(tc["display"], f"Tool · {tc.get('name', 'memory')}")
+
+            if result.memories_changed:
+                await self._broadcast("memories_updated", self._memories_payload())
+
+            meta = f"{result.route_label} · {result.latency_ms:.0f} ms"
+            if result.display_text and not skip_final:
+                await self._emit_output(result.display_text, meta)
+
+            if speak and self.enable_tts and result.spoken_text and not skip_final:
+                await asyncio.to_thread(self.tts.speak_blocking, result.spoken_text)
+
+            if result.state_transition in VALID_STATES:
+                await self.set_call_state(result.state_transition, reason="voice_command")
         finally:
-            self.processing_state = "idle"
-            self._reset_activity_timer()
-
-        if result.earcon:
-            self.earcons.play(result.earcon)
-
-        if result.config_changed:
-            self.earcons.set_enabled(bool(self.config.get_value("earcons_enabled", True)))
-            self._sync_tts_config()
-            self._sync_stt_and_audio_config()
-            if not bool(self.config.get_value("space_to_send", False)) and self._pending_voice_chunks:
-                await self._clear_pending_voice_draft(broadcast=True)
+            # Stay on Thinking until the reply is spoken, then show the sleep countdown.
+            transitioned = result is not None and result.state_transition in VALID_STATES
+            if self.processing_state == "thinking":
+                self.processing_state = "idle"
+            if not transitioned:
                 self._reset_activity_timer()
-            await self._broadcast("config_updated", self.config.public_snapshot())
+                await self._broadcast("status", self.get_status_snapshot())
 
-        if result.registry_changed:
-            await self._broadcast("registry_updated", self._registry_payload())
-
-        for tc in result.tool_calls:
-            if tc.get("display"):
-                await self._emit_tool(tc["display"], f"Tool · {tc.get('name', 'memory')}")
-
-        if result.memories_changed:
-            await self._broadcast("memories_updated", self._memories_payload())
-
-        meta = f"{result.route_label} · {result.latency_ms:.0f} ms"
-        if result.display_text:
-            await self._emit_output(result.display_text, meta)
-
-        if speak and self.enable_tts and result.spoken_text:
-            await asyncio.to_thread(self.tts.speak_blocking, result.spoken_text)
-
-        if result.state_transition in VALID_STATES:
-            await self.set_call_state(result.state_transition, reason="voice_command")
-        else:
-            self._reset_activity_timer()
-            await self._broadcast("status", self.get_status_snapshot())
-
+        assert result is not None
         return {
             "ok": True,
             "call_state": self.call_state,
@@ -631,34 +968,200 @@ class CallieDaemon:
     # Event Broadcasts & Transcript History
     # ------------------------------------------------------------------
 
+    def _conversation_dir(self) -> Path:
+        return self.registry.path.parent
+
+    def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+
+    def _next_transcript_id(self) -> str:
+        self._transcript_seq += 1
+        return f"t{self._transcript_seq}"
+
+    def _save_transcript(self) -> None:
+        self._write_json(
+            self._conversation_dir() / "transcript.json",
+            {"version": 1, "next_id": self._transcript_seq, "items": list(self._transcript_history)},
+        )
+
+    def _save_chat_history(self) -> None:
+        self._write_json(
+            self._conversation_dir() / "chat_history.json",
+            {"version": 1, "messages": list(self.router.history)},
+        )
+
+    def _load_persisted_conversation(self) -> None:
+        transcript_path = self._conversation_dir() / "transcript.json"
+        if transcript_path.exists():
+            try:
+                raw = json.loads(transcript_path.read_text(encoding="utf-8"))
+                items = raw.get("items") if isinstance(raw, dict) else None
+                if isinstance(items, list):
+                    cleaned = [item for item in items if isinstance(item, dict) and item.get("role") and item.get("text")]
+                    self._transcript_history.extend(cleaned[-150:])
+                    self._transcript_seq = max(
+                        int(raw.get("next_id") or 0),
+                        self._transcript_seq,
+                    )
+                    for item in self._transcript_history:
+                        ident = str(item.get("id") or "")
+                        if ident.startswith("t") and ident[1:].isdigit():
+                            self._transcript_seq = max(self._transcript_seq, int(ident[1:]))
+            except Exception as exc:
+                log.warning("Could not load transcript: %s", exc)
+        history_path = self._conversation_dir() / "chat_history.json"
+        if history_path.exists():
+            try:
+                raw = json.loads(history_path.read_text(encoding="utf-8"))
+                messages = raw.get("messages") if isinstance(raw, dict) else None
+                if isinstance(messages, list):
+                    self.router.history.clear()
+                    for msg in messages[-32:]:
+                        if isinstance(msg, dict) and msg.get("role"):
+                            self.router.history.append(msg)
+            except Exception as exc:
+                log.warning("Could not load chat history: %s", exc)
+        self._adopt_pending_output()
+
+    def _adopt_pending_output(self) -> None:
+        self._pending_output_id = None
+        for item in reversed(self._transcript_history):
+            if item.get("role") == "tool":
+                continue
+            if item.get("role") == "output" and item.get("pending"):
+                self._pending_output_id = str(item.get("id") or "") or None
+            return
+
+    def _mark_expects_reply(self, reply_text: str) -> None:
+        cleaned = (reply_text or "").strip()
+        if not cleaned:
+            return
+        for item in reversed(self._transcript_history):
+            if item.get("role") != "input":
+                continue
+            item["expects_reply"] = True
+            item["reply_text"] = cleaned
+            self._save_transcript()
+            return
+
+    def _unanswered_user_turn(self) -> dict[str, Any] | None:
+        for item in reversed(self._transcript_history):
+            role = item.get("role")
+            if role == "tool" or (role == "output" and item.get("pending")):
+                continue
+            if role == "output":
+                return None
+            if role == "input":
+                text = str(item.get("reply_text") or item.get("text") or "").strip()
+                if item.get("expects_reply") and text:
+                    return item
+                return None
+        return None
+
+    def _schedule_heal(self) -> None:
+        if self._heal_task is not None and not self._heal_task.done():
+            return
+        if self.processing_state != "idle":
+            return
+        turn = self._unanswered_user_turn()
+        if turn is None:
+            return
+        turn_id = str(turn.get("id") or "")
+        if not turn_id or turn_id in self._healed_ids:
+            return
+        self._healed_ids.add(turn_id)
+        self._heal_task = asyncio.create_task(self._heal_unanswered(dict(turn)), name="callie-heal-reply")
+
+    async def _heal_unanswered(self, turn: dict[str, Any]) -> None:
+        try:
+            async with self._utterance_lock:
+                current = self._unanswered_user_turn()
+                if current is None or current.get("id") != turn.get("id"):
+                    return
+                if self.processing_state != "idle":
+                    return
+                text = str(turn.get("reply_text") or turn.get("text") or "").strip()
+                if not text:
+                    return
+                self._adopt_pending_output()
+                log.info("Answering the unanswered user message %r", text)
+                await self._execute_and_respond(text, speak=self.enable_tts, play_processing=True)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.warning("Could not answer the unanswered user message: %s", exc)
+
+    async def _announce_generation(self, label: str) -> None:
+        if self._pending_output_id:
+            return
+        item = {
+            "id": self._next_transcript_id(),
+            "role": "output",
+            "text": "…",
+            "meta": f"Generating · {label}",
+            "pending": True,
+            "timestamp": dt.datetime.now().strftime("%H:%M:%S"),
+        }
+        self._pending_output_id = item["id"]
+        self._transcript_history.append(item)
+        self._save_transcript()
+        await self._broadcast("transcript_output", item)
+
     async def _emit_input(self, text: str, meta: str) -> None:
         item = {
+            "id": self._next_transcript_id(),
             "role": "input",
             "text": text,
             "meta": meta,
             "timestamp": dt.datetime.now().strftime("%H:%M:%S"),
+            "expects_reply": False,
         }
         self._transcript_history.append(item)
+        self._save_transcript()
         await self._broadcast("transcript_input", item)
 
     async def _emit_output(self, text: str, meta: str) -> None:
+        self._turn_committed = True
+        now = dt.datetime.now().strftime("%H:%M:%S")
+        if self._pending_output_id:
+            item_id = self._pending_output_id
+            self._pending_output_id = None
+            for item in reversed(self._transcript_history):
+                if item.get("id") == item_id:
+                    item["text"] = text
+                    item["meta"] = meta
+                    item["pending"] = False
+                    item["timestamp"] = now
+                    self._save_transcript()
+                    await self._broadcast("transcript_output", {**item, "replaces": item_id})
+                    return
         item = {
+            "id": self._next_transcript_id(),
             "role": "output",
             "text": text,
             "meta": meta,
-            "timestamp": dt.datetime.now().strftime("%H:%M:%S"),
+            "pending": False,
+            "timestamp": now,
         }
         self._transcript_history.append(item)
+        self._save_transcript()
         await self._broadcast("transcript_output", item)
 
     async def _emit_tool(self, text: str, meta: str) -> None:
+        self._turn_committed = True
         item = {
+            "id": self._next_transcript_id(),
             "role": "tool",
             "text": text,
             "meta": meta,
             "timestamp": dt.datetime.now().strftime("%H:%M:%S"),
         }
         self._transcript_history.append(item)
+        self._save_transcript()
         await self._broadcast("transcript_tool", item)
 
     async def _broadcast(self, event: str, data: Any) -> None:
@@ -692,7 +1195,11 @@ class CallieDaemon:
             "sleep_timeout_sec": int(self.config.get_value("sleep_timeout_sec", 30)),
             "sleep_remaining_sec": round(rem, 1) if rem is not None else None,
             "direct_pointers_in_sleep": bool(self.config.get_value("direct_pointers_in_sleep", False)),
-            "space_to_send": bool(self.config.get_value("space_to_send", False)),
+            "listen_mode": self._listen_mode(),
+            "space_to_send": self._is_space_to_send(),
+            "ptt_holding": self._ptt_active,
+            "thinking_enabled": bool(self.config.get_value("thinking_enabled", False)),
+            "thinking_supported": model_supports_thinking(active),
             "pending_voice_draft": self.get_pending_voice_draft(),
             "has_pending_voice_draft": bool(self._pending_voice_chunks),
             "earcons_enabled": bool(self.config.get_value("earcons_enabled", True)),
@@ -832,6 +1339,7 @@ class CallieDaemon:
                 init_evt = {"event": "status", "data": self.get_status_snapshot()}
                 writer.write((json.dumps(init_evt) + "\n").encode("utf-8"))
                 await writer.drain()
+                self._schedule_heal()
                 # Hold open until client disconnects
                 while not reader.at_eof():
                     chunk = await reader.read(256)
@@ -900,6 +1408,15 @@ class CallieDaemon:
         if cmd == "DISCARD_VOICE_DRAFT":
             return await self.discard_voice_draft()
 
+        if cmd == "PTT_BEGIN":
+            return await self.begin_push_to_talk()
+
+        if cmd == "PTT_END":
+            return await self.end_push_to_talk(speak=req.get("speak"))
+
+        if cmd == "PTT_CANCEL":
+            return await self.cancel_push_to_talk()
+
         if cmd == "GET_CONFIG":
             return {"ok": True, "config": self.config.public_snapshot(), "status": self.get_status_snapshot()}
 
@@ -913,11 +1430,16 @@ class CallieDaemon:
                 for p in patch["providers"]:
                     if str(p.get("api_key", "")).startswith("••••"):
                         p["api_key"] = existing_keys.get(p.get("id", ""), "")
+            previous_ollama_binary = str(self.config.get_value("ollama_binary", "") or "")
             self.config.update(patch)
+            if "ollama_binary" in patch and self.socket_path == default_socket_path():
+                await self._restart_ollama_service_if_needed(previous_ollama_binary)
             self.earcons.set_enabled(bool(self.config.get_value("earcons_enabled", True)))
             self._sync_tts_config()
             self._sync_stt_and_audio_config()
-            if not bool(self.config.get_value("space_to_send", False)) and self._pending_voice_chunks:
+            if self._listen_mode() != "push_to_talk" and self._ptt_active:
+                await self.cancel_push_to_talk()
+            if not self._is_space_to_send() and self._pending_voice_chunks:
                 await self._clear_pending_voice_draft(broadcast=True)
                 self._reset_activity_timer()
             status = self.get_status_snapshot()
@@ -1112,9 +1634,10 @@ class CallieDaemon:
                         "provider_id": "ollama",
                         "model_name": tag,
                         "label": f"Local · {tag}",
-                        "level": 6,
+                        "level": 8,
                         "tier_name": "Local",
                         "enabled_in_menu": True,
+                        "supports_thinking": model_supports_thinking({"model_name": tag}),
                         "disable_thinking": False,
                         "num_ctx": 4096,
                     })

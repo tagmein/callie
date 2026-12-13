@@ -222,12 +222,13 @@ class CommandsSettingsWindow(Adw.Window):
         self._direct_ptr_switch.connect("notify::active", self._on_setting_changed)
         call_group.add(self._direct_ptr_switch)
 
-        self._space_to_send_switch = Adw.SwitchRow(
-            title="Press Space to Send Voice Input",
-            subtitle="Buffer spoken input into a pending draft and press Space in the Live Transcript window to send (Esc to discard).",
+        self._listen_mode_combo = Adw.ComboRow(
+            title="Listening Mode",
+            subtitle="Live sends each phrase. Push to Talk records only while Space is held. Space to Send waits for Space.",
         )
-        self._space_to_send_switch.connect("notify::active", self._on_setting_changed)
-        call_group.add(self._space_to_send_switch)
+        self._listen_mode_combo.set_model(Gtk.StringList.new(["Live", "Push to Talk", "Space to Send"]))
+        self._listen_mode_combo.connect("notify::selected", self._on_setting_changed)
+        call_group.add(self._listen_mode_combo)
 
         audio_group = Adw.PreferencesGroup(title="Audio Feedback Chimes")
 
@@ -335,6 +336,15 @@ class CommandsSettingsWindow(Adw.Window):
         self._stt_silence_end_spin.set_subtitle("Trailing silence before ending a sentence; higher values prevent mid-sentence splits (default: 700 ms).")
         self._stt_silence_end_spin.connect("notify::value", self._on_stt_setting_changed)
         stt_group.add(self._stt_silence_end_spin)
+
+        self._voice_delay_spin = Adw.SpinRow.new_with_range(0, 5000, 50)
+        self._voice_delay_spin.set_title("Submit Delay (ms)")
+        self._voice_delay_spin.set_subtitle(
+            "Wait after you finish speaking before the words are sent. "
+            "A follow-on phrase during the wait is included. Default is 0."
+        )
+        self._voice_delay_spin.connect("notify::value", self._on_stt_setting_changed)
+        stt_group.add(self._voice_delay_spin)
 
         self._stt_min_conf_spin = Adw.SpinRow.new_with_range(0.00, 0.95, 0.05)
         self._stt_min_conf_spin.set_digits(2)
@@ -690,7 +700,10 @@ class CommandsSettingsWindow(Adw.Window):
             self._pause_spin.set_value(float(cfg.get("tts_sentence_silence", 0.22)))
             self._sleep_spin.set_value(float(cfg.get("sleep_timeout_sec", 30)))
             self._direct_ptr_switch.set_active(bool(cfg.get("direct_pointers_in_sleep", False)))
-            self._space_to_send_switch.set_active(bool(cfg.get("space_to_send", False)))
+            mode = str(cfg.get("listen_mode") or "")
+            if mode not in ("live", "push_to_talk", "space_to_send"):
+                mode = "space_to_send" if cfg.get("space_to_send") else "live"
+            self._listen_mode_combo.set_selected({"live": 0, "push_to_talk": 1, "space_to_send": 2}[mode])
             self._earcons_switch.set_active(bool(cfg.get("earcons_enabled", True)))
 
             self._stt_spectral_switch.set_active(bool(cfg.get("stt_spectral_vad", True)))
@@ -701,6 +714,7 @@ class CommandsSettingsWindow(Adw.Window):
             self._stt_mult_spin.set_value(float(cfg.get("stt_vad_multiplier", 2.80)))
             self._stt_onset_spin.set_value(float(cfg.get("stt_onset_ms", 100)))
             self._stt_silence_end_spin.set_value(float(cfg.get("stt_silence_end_ms", 700)))
+            self._voice_delay_spin.set_value(float(cfg.get("voice_submit_delay_ms", 0)))
             self._stt_min_conf_spin.set_value(float(cfg.get("stt_min_confidence", 0.45)))
             self._stt_no_speech_spin.set_value(float(cfg.get("stt_no_speech_thold", 0.55)))
             self._stt_beam_spin.set_value(float(cfg.get("stt_beam_size", 1)))
@@ -737,7 +751,9 @@ class CommandsSettingsWindow(Adw.Window):
             "tts_sentence_silence": round(float(self._pause_spin.get_value()), 2),
             "sleep_timeout_sec": int(self._sleep_spin.get_value()),
             "direct_pointers_in_sleep": bool(self._direct_ptr_switch.get_active()),
-            "space_to_send": bool(self._space_to_send_switch.get_active()),
+            "listen_mode": ("live", "push_to_talk", "space_to_send")[idx]
+            if (idx := int(self._listen_mode_combo.get_selected())) in (0, 1, 2)
+            else "live",
             "earcons_enabled": bool(self._earcons_switch.get_active()),
         }
         self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": patch})
@@ -752,6 +768,7 @@ class CommandsSettingsWindow(Adw.Window):
             "stt_vad_multiplier": round(float(self._stt_mult_spin.get_value()), 2),
             "stt_onset_ms": int(round(float(self._stt_onset_spin.get_value()))),
             "stt_silence_end_ms": int(round(float(self._stt_silence_end_spin.get_value()))),
+            "voice_submit_delay_ms": int(round(float(self._voice_delay_spin.get_value()))),
             "stt_min_confidence": round(float(self._stt_min_conf_spin.get_value()), 2),
             "stt_no_speech_thold": round(float(self._stt_no_speech_spin.get_value()), 2),
             "stt_beam_size": int(round(float(self._stt_beam_spin.get_value()))),
@@ -779,6 +796,7 @@ class CommandsSettingsWindow(Adw.Window):
 
     def _on_reset_stt_defaults(self, *_args) -> None:
         patch = dict(STT_PRESETS[0]["config"])
+        patch["voice_submit_delay_ms"] = 0
         self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": patch}, self._on_config)
 
     def _on_calibrate_mic(self, *_args) -> None:

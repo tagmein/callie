@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 import os
 import re
 import shlex
@@ -15,9 +16,13 @@ from typing import Any, Awaitable, Callable
 
 import psutil
 
-from .config import ConfigManager
+from .about import build_about_report, tree_about_topic
+from .android import AdbClient, AndroidError, spoken_app_name, spoken_label
+from .config import ConfigManager, model_supports_thinking, normalize_listen_mode
 from .registry import RegistryStore, validate_safe_shell
 from .voices import get_voice_entry, list_voices_with_status, resolve_voice_hint
+
+_log = logging.getLogger("callie.phone")
 
 
 @dataclass(slots=True)
@@ -30,7 +35,9 @@ class CommandContext:
     open_ui_callback: Callable[[str], None] | None = None
     timer_manager: "TimerManager | None" = None
     llm_runner: Callable[[str], Awaitable[str]] | None = None
+    runtime_facts: Callable[[], dict[str, Any]] | None = None
     dry_run: bool = False
+    android: AdbClient | None = None
 
 
 @dataclass(slots=True)
@@ -167,6 +174,41 @@ BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
         "args_schema": {},
         "examples": ["lock the screen"],
     },
+    "phone.status": {
+        "id": "phone.status",
+        "name": "Phone Status",
+        "description": "Report the USB-connected Android phone, its battery, and whether the screen is on.",
+        "args_schema": {},
+        "examples": ["is my phone connected", "phone status"],
+    },
+    "phone.open_app": {
+        "id": "phone.open_app",
+        "name": "Open Phone App",
+        "description": "Launch an app on the connected Android phone by its spoken name.",
+        "args_schema": {"app": "string app name"},
+        "examples": ["open Gmail on my phone", "launch maps on my phone"],
+    },
+    "phone.tap": {
+        "id": "phone.tap",
+        "name": "Tap Phone Control",
+        "description": "Tap a labeled control on the Android phone using the UI hierarchy, not a screenshot.",
+        "args_schema": {"target": "visible label, such as Compose"},
+        "examples": ["tap Compose on my phone", "press Search on my phone"],
+    },
+    "phone.read_screen": {
+        "id": "phone.read_screen",
+        "name": "Read Phone Screen",
+        "description": "Speak the labeled controls currently on the Android phone screen.",
+        "args_schema": {},
+        "examples": ["what's on my phone", "read my phone screen"],
+    },
+    "phone.key": {
+        "id": "phone.key",
+        "name": "Phone Navigation Key",
+        "description": "Press home, back, or recents on the connected Android phone.",
+        "args_schema": {"key": "'home' | 'back' | 'recents'"},
+        "examples": ["go home on my phone", "press back on my phone"],
+    },
     "settings.get": {
         "id": "settings.get",
         "name": "Read Callie Settings",
@@ -182,14 +224,16 @@ BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
             "tts_voice_id (voice name/accent/gender), tts_speed (0.5..2.0 or 'faster'|'slower'|'normal'), "
             "tts_volume (0..150 or 'louder'|'quieter'), tts_noise_scale (0.0..1.0 expressiveness), "
             "tts_noise_w (0.0..1.0 cadence), tts_sentence_silence (0.0..1.5 seconds), "
-            "sleep_timeout_sec (5..600), direct_pointers_in_sleep (bool), space_to_send (bool), "
-            "earcons_enabled (bool), open_ui ('transcript'|'memories'|'models'|'commands'|'voices'|'stt')."
+            "sleep_timeout_sec (5..600), voice_submit_delay_ms (0..5000, wait after listening before sending), "
+            "direct_pointers_in_sleep (bool), listen_mode (live|push_to_talk|space_to_send), space_to_send (bool), "
+            "earcons_enabled (bool), thinking_enabled (bool, only on models that support thinking), "
+            "open_ui ('transcript'|'memories'|'models'|'commands'|'voices'|'stt')."
         ),
         "args_schema": {
             "key": (
                 "'active_model_id'|'tts_voice_id'|'tts_speed'|'tts_volume'|'tts_noise_scale'|"
-                "'tts_noise_w'|'tts_sentence_silence'|'sleep_timeout_sec'|'direct_pointers_in_sleep'|"
-                "'space_to_send'|'earcons_enabled'|'tts_rate'|'open_ui'"
+                "'tts_noise_w'|'tts_sentence_silence'|'sleep_timeout_sec'|'voice_submit_delay_ms'|'direct_pointers_in_sleep'|"
+                "'listen_mode'|'space_to_send'|'earcons_enabled'|'thinking_enabled'|'tts_rate'|'open_ui'"
             ),
             "value": "string | number | boolean",
         },
@@ -200,14 +244,25 @@ BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
             "set voice volume to 85 percent",
             "speak more expressively",
             "set sleep timeout to 45 seconds",
+            "set voice delay to 1 second",
             "enable direct pointers in sleep mode",
+            "switch to push to talk",
             "enable press space to send",
+            "enable thinking",
+            "disable thinking",
             "disable space to send",
             "disable audio feedback",
             "speak faster",
             "open live transcript",
             "open voice settings",
         ],
+    },
+    "callie.about": {
+        "id": "callie.about",
+        "name": "About Callie",
+        "description": "Explain Callie's architecture and report live model and system stats.",
+        "args_schema": {"topic": "overview | pipeline | models | speech | router | memory | interface | runtime | all"},
+        "examples": ["how do you work", "what model are you running"],
     },
     "callie.list_voices": {
         "id": "callie.list_voices",
@@ -259,6 +314,19 @@ def format_duration(seconds: int) -> str:
     if s or not parts:
         parts.append(f"{s} second" + ("s" if s != 1 else ""))
     return " and ".join(parts)
+
+
+def _format_submit_delay(value: Any) -> str:
+    try:
+        ms = max(0, int(round(float(value or 0))))
+    except (TypeError, ValueError):
+        ms = 0
+    if ms <= 0:
+        return "off"
+    if ms % 1000 == 0:
+        seconds = ms // 1000
+        return f"{seconds} second" + ("s" if seconds != 1 else "")
+    return f"{ms} milliseconds"
 
 
 async def execute_builtin_command(
@@ -488,14 +556,27 @@ async def execute_builtin_command(
         v_entry = get_voice_entry(str(cfg.get("tts_voice_id", "")))
         v_name = v_entry["name"] if v_entry else cfg.get("tts_voice_id", "default")
         direct = "enabled" if cfg.get("direct_pointers_in_sleep") else "disabled"
-        space_send = "enabled" if cfg.get("space_to_send") else "disabled"
+        mode = str(cfg.get("listen_mode") or ("space_to_send" if cfg.get("space_to_send") else "live"))
+        mode_label = {
+            "live": "live",
+            "push_to_talk": "push to talk",
+            "space_to_send": "press space to send",
+        }.get(mode, "live")
+        space_send = "enabled" if mode == "space_to_send" else "disabled"
         earcons = "enabled" if cfg.get("earcons_enabled", True) else "disabled"
+        if model_supports_thinking(active):
+            thinking = "enabled" if cfg.get("thinking_enabled") else "disabled"
+        else:
+            thinking = "unavailable on this model"
         spoken = (
             f"Active model is {active.get('label', active.get('model_name'))}. "
             f"Active voice is {v_name} at {cfg.get('tts_speed', 1.0):.2f}x speed and {cfg.get('tts_volume', 90)} percent volume. "
             f"Sleep timeout is {cfg.get('sleep_timeout_sec', 30)} seconds. "
+            f"Voice submit delay is {_format_submit_delay(cfg.get('voice_submit_delay_ms', 0))}. "
             f"Direct pointers in sleep mode are {direct}. "
+            f"Listening mode is {mode_label}. "
             f"Press space to send is {space_send}. "
+            f"Thinking is {thinking}. "
             f"Audio feedback chimes are {earcons}."
         )
         return CommandResult(True, spoken, spoken)
@@ -589,11 +670,28 @@ async def execute_builtin_command(
             spoken = f"Sleep inactivity timeout set to {sec} seconds."
             return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
 
+        if key == "voice_submit_delay_ms":
+            ms = max(0, min(5000, int(round(float(val)))))
+            ctx.config.update({"voice_submit_delay_ms": ms})
+            spoken = f"Voice submit delay is {_format_submit_delay(ms)}."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
         if key == "direct_pointers_in_sleep":
             flag = bool(val)
             ctx.config.update({"direct_pointers_in_sleep": flag})
             state_txt = "enabled" if flag else "disabled"
             spoken = f"Direct pointers in sleep mode {state_txt}."
+            return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "listen_mode":
+            mode = normalize_listen_mode(val)
+            ctx.config.update({"listen_mode": mode})
+            label = {
+                "live": "live",
+                "push_to_talk": "push to talk",
+                "space_to_send": "press space to send",
+            }[mode]
+            spoken = f"Listening mode is {label}."
             return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
 
         if key == "space_to_send":
@@ -611,6 +709,19 @@ async def execute_builtin_command(
             state_txt = "enabled" if flag else "disabled"
             spoken = f"Press space to send mode {state_txt}."
             return CommandResult(True, spoken, spoken, earcon="learned", config_changed=True)
+
+        if key == "thinking_enabled":
+            flag = bool(val) if not isinstance(val, str) else val.strip().lower() not in (
+                "false", "0", "no", "off", "disable", "disabled",
+            )
+            active = ctx.config.get_active_model()
+            if flag and not model_supports_thinking(active):
+                label = active.get("label") or active.get("model_name") or "This model"
+                return CommandResult(False, f"{label} does not support thinking.")
+            ctx.config.update({"thinking_enabled": flag})
+            state_txt = "enabled" if flag else "disabled"
+            spoken = f"Thinking {state_txt}."
+            return CommandResult(True, spoken, spoken, earcon="learned" if flag else None, config_changed=True)
 
         if key == "earcons_enabled":
             flag = bool(val)
@@ -642,6 +753,10 @@ async def execute_builtin_command(
 
         return CommandResult(False, f"Unknown setting {key}.")
 
+    if command_id == "callie.about":
+        report = build_about_report(ctx, str(args.get("topic") or ""), "")
+        return CommandResult(True, report["spoken"], report["detail"])
+
     if command_id == "callie.list_voices":
         installed = [v for v in list_voices_with_status() if v.get("installed")]
         active_id = str(ctx.config.get_value("tts_voice_id", ""))
@@ -658,12 +773,12 @@ async def execute_builtin_command(
             spoken = (
                 f"You have {len(user_cmds)} custom command"
                 + ("s" if len(user_cmds) != 1 else "")
-                + f": {custom_names}. Plus {len(builtin_names)} built-in commands like time, status, timers, volume, and settings."
+                + f": {custom_names}. Plus {len(builtin_names)} built-in commands like time, status, timers, volume, phone, and settings."
             )
         else:
             spoken = (
                 f"You have {len(builtin_names)} built-in commands including time, date, system status, "
-                f"volume, media, timers, and voice settings, and no custom commands yet."
+                f"volume, media, timers, phone, and voice settings, and no custom commands yet."
             )
         return CommandResult(True, spoken, spoken)
 
@@ -692,6 +807,71 @@ async def execute_builtin_command(
             earcon="sleep",
             state_transition="disconnected",
         )
+
+    if command_id.startswith("phone."):
+        return await _execute_phone(command_id, args, ctx)
+
+    return CommandResult(False, f"Unknown built-in command {command_id}.")
+
+
+def _phone_target(args: dict[str, Any]) -> str:
+    raw = str(args.get("target") or args.get("label") or "").strip()
+    return re.sub(r"\s+(?:button|icon)$", "", raw, flags=re.IGNORECASE).strip()
+
+
+async def _phone_call(ctx: CommandContext, fn: Callable[[AdbClient], Any]) -> CommandResult:
+    client = ctx.android if ctx.android is not None else AdbClient()
+    try:
+        result = await asyncio.to_thread(fn, client)
+    except AndroidError as exc:
+        return CommandResult(False, exc.spoken, exc.spoken)
+    except Exception:
+        _log.exception("phone command failed")
+        return CommandResult(False, "I couldn't reach your phone.")
+    return CommandResult(True, result.spoken, result.display or result.spoken)
+
+
+async def _execute_phone(command_id: str, args: dict[str, Any], ctx: CommandContext) -> CommandResult:
+    if command_id == "phone.status":
+        if ctx.dry_run:
+            return CommandResult(True, "I would check your phone.")
+        return await _phone_call(ctx, lambda client: client.status())
+
+    if command_id == "phone.open_app":
+        app = str(args.get("app") or "").strip()
+        app = re.sub(r"\s+app$", "", app, flags=re.IGNORECASE).strip()
+        if not app:
+            return CommandResult(False, "Tell me which app to open on your phone.")
+        display = spoken_app_name(app)
+        if ctx.dry_run:
+            return CommandResult(True, f"I would open {display} on your phone.")
+        return await _phone_call(ctx, lambda client: client.open_app(app))
+
+    if command_id == "phone.tap":
+        target = _phone_target(args)
+        if not target:
+            return CommandResult(False, "Tell me what to tap on your phone.")
+        if ctx.dry_run:
+            return CommandResult(True, f"I would tap {spoken_label(target)} on your phone.")
+        return await _phone_call(ctx, lambda client: client.tap_label(target))
+
+    if command_id == "phone.read_screen":
+        if ctx.dry_run:
+            return CommandResult(True, "I would read your phone screen.")
+        return await _phone_call(ctx, lambda client: client.read_screen())
+
+    if command_id == "phone.key":
+        key = str(args.get("key") or "").strip().lower()
+        if key not in {"home", "back", "recents"}:
+            return CommandResult(False, "I can press home, back, or recents on your phone.")
+        if ctx.dry_run:
+            spoken = {
+                "home": "I would go home on your phone.",
+                "back": "I would press back on your phone.",
+                "recents": "I would show recent apps on your phone.",
+            }[key]
+            return CommandResult(True, spoken)
+        return await _phone_call(ctx, lambda client: client.press_key(key))
 
     return CommandResult(False, f"Unknown built-in command {command_id}.")
 

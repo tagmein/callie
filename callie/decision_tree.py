@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .about import tree_about_topic
 from .registry import RegistryStore, normalize_phrase
 from .wake import is_wake_token, strip_trailing_vocative_wake
 
@@ -107,6 +108,31 @@ def parse_spoken_duration_seconds(text: str) -> int | None:
     return sec if sec >= 1 else None
 
 
+def _parse_voice_delay_ms(text: str) -> int | None:
+    """Parse a submit-delay phrase into milliseconds, from 0 through 5000."""
+    raw = re.sub(r"[,]", " ", (text or "").strip().lower().replace("-", " "))
+    raw = re.sub(r"[.!?]+$", "", raw).strip()
+    raw = re.sub(r"\s+", " ", raw)
+    if raw in {"0", "zero", "off", "none", "no delay"}:
+        return 0
+    if raw in {"half a second", "half second", "a half second"}:
+        return 500
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(milliseconds|millisecond|ms|seconds|second|secs|sec)?", raw)
+    if not match:
+        return None
+    qty = float(match.group(1))
+    unit = match.group(2) or ""
+    if unit.startswith("sec"):
+        ms = int(round(qty * 1000))
+    elif unit.startswith("milli") or unit == "ms":
+        ms = int(round(qty))
+    elif qty <= 10:
+        ms = int(round(qty * 1000))
+    else:
+        ms = int(round(qty))
+    return max(0, min(5000, ms))
+
+
 def strip_polite_prefix(text: str) -> str:
     raw = (text or "").strip()
     if not raw:
@@ -136,6 +162,63 @@ class TreeDecision:
     pointer: dict[str, Any] | None = None
     user_command: dict[str, Any] | None = None
     reason: str = ""
+
+
+_ON_PHONE = r"on\s+(?:my\s+|the\s+)?(?:phone|android)"
+
+
+def _resolve_phone_command(norm: str) -> tuple[str, dict[str, Any], str] | None:
+    """Phrases that name the phone, so desktop commands stay on the desktop."""
+    if norm in {
+        "phone status",
+        "android status",
+        "is my phone connected",
+        "is the phone connected",
+        "is my android connected",
+        "check my phone",
+        "check the phone",
+        "check on my phone",
+    } or re.fullmatch(
+        r"how(?:\s+s|\s+is|s)\s+(?:my\s+|the\s+)?(?:phone|android)(?:\s+doing|\s+battery)?",
+        norm,
+    ):
+        return "phone.status", {}, "phone:status"
+
+    if re.fullmatch(
+        r"(?:what(?:\s+s|\s+is|s)\s+on|what\s+do\s+you\s+see\s+on|read|describe)"
+        r"\s+(?:my\s+|the\s+)?(?:phone|android)(?:\s+screen)?",
+        norm,
+    ):
+        return "phone.read_screen", {}, "phone:read"
+
+    key = re.fullmatch(
+        rf"(?:press\s+|tap\s+|hit\s+|show\s+|go\s+)?(home|back|recents)(?:\s+button)?\s+{_ON_PHONE}",
+        norm,
+    )
+    if key:
+        return "phone.key", {"key": key.group(1)}, "phone:key"
+
+    tap = re.fullmatch(
+        rf"(?:tap|press|touch|click|hit)\s+(?:the\s+)?(.+?)\s+{_ON_PHONE}",
+        norm,
+    )
+    if tap:
+        target = re.sub(r"\s+(?:button|icon)$", "", tap.group(1)).strip()
+        if target in {"home", "back", "recents"}:
+            return "phone.key", {"key": target}, "phone:key"
+        if target:
+            return "phone.tap", {"target": target}, "phone:tap"
+
+    opened = re.fullmatch(
+        rf"(?:open|launch|start)(?:\s+up)?\s+(?:the\s+|my\s+|a\s+|an\s+)?(.+?)\s+{_ON_PHONE}",
+        norm,
+    )
+    if opened:
+        app = re.sub(r"\s+app$", "", opened.group(1)).strip()
+        if app and app not in {"phone", "android", "it", "that", "app"}:
+            return "phone.open_app", {"app": app}, "phone:open"
+
+    return None
 
 
 def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None:
@@ -171,6 +254,10 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
     ):
         return "settings.get", {}, "settings:get"
 
+    about_topic = tree_about_topic(raw)
+    if about_topic:
+        return "callie.about", {"topic": about_topic}, f"about:{about_topic}"
+
     if norm in ("list voices", "list available voices", "what voices are available", "show voices"):
         return "callie.list_voices", {}, "voices:list"
 
@@ -189,10 +276,10 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
             return "settings.update", {"key": "active_model_id", "value": f"level {num}"}, "settings:model_level"
 
     m_tier = re.match(
-        r"^(?:switch|change|set)(?:\s+active)?(?:\s+model)?\s+to\s+(?:the\s+)?(reflex|nimble|balanced|capable|max(?:\s+ceiling)?)(?:\s+model)?$",
+        r"^(?:switch|change|set)(?:\s+active)?(?:\s+model)?\s+to\s+(?:the\s+)?(reflex|nimble|balanced|adept|capable|max(?:\s+ceiling)?)(?:\s+model)?$",
         norm,
     ) or re.match(
-        r"^use\s+(?:the\s+)?(reflex|nimble|balanced|capable|max(?:\s+ceiling)?)(?:\s+model)?$",
+        r"^use\s+(?:the\s+)?(reflex|nimble|balanced|adept|capable|max(?:\s+ceiling)?)(?:\s+model)?$",
         norm,
     )
     if m_tier:
@@ -224,13 +311,52 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
             sec = num * 60 if unit.startswith("min") else num
             return "settings.update", {"key": "sleep_timeout_sec", "value": sec}, "settings:sleep_timeout"
 
+    # 2c) Wait after listening before the words are sent on.
+    if re.match(r"^(?:disable|turn off)\s+(?:the\s+)?(?:voice|submit|listening)\s+delay$", norm) or norm in (
+        "no voice delay",
+        "voice delay off",
+    ):
+        return "settings.update", {"key": "voice_submit_delay_ms", "value": 0}, "settings:voice_delay_off"
+    m_delay = re.match(
+        r"^(?:set|change)\s+(?:the\s+)?(?:voice|submit|listening)\s+delay\s+to\s+(.+)$",
+        re.sub(r"[.!?]+$", "", cleaned).strip().lower(),
+    )
+    if m_delay:
+        delay_ms = _parse_voice_delay_ms(m_delay.group(1))
+        if delay_ms is not None:
+            return "settings.update", {"key": "voice_submit_delay_ms", "value": delay_ms}, "settings:voice_delay"
+
+    # 2b) Reasoning toggle. Only models that support thinking can turn it on.
+    if re.match(
+        r"^(?:enable|turn on|activate)\s+thinking(?:\s+mode)?$",
+        norm,
+    ) or re.match(r"^turn\s+thinking\s+on(?:\s+mode)?$", norm):
+        return "settings.update", {"key": "thinking_enabled", "value": True}, "settings:thinking_on"
+    if re.match(
+        r"^(?:disable|turn off|deactivate|stop)\s+thinking(?:\s+mode)?$",
+        norm,
+    ) or re.match(r"^turn\s+thinking\s+off(?:\s+mode)?$", norm):
+        return "settings.update", {"key": "thinking_enabled", "value": False}, "settings:thinking_off"
+
     # 3) Direct pointers in sleep mode
     if re.match(r"^(?:enable|turn on|allow)\s+direct\s+pointers?(?:\s+in\s+sleep(?:\s+mode)?)?$", norm):
         return "settings.update", {"key": "direct_pointers_in_sleep", "value": True}, "settings:direct_pointers_on"
     if re.match(r"^(?:disable|turn off|disallow)\s+direct\s+pointers?(?:\s+in\s+sleep(?:\s+mode)?)?$", norm):
         return "settings.update", {"key": "direct_pointers_in_sleep", "value": False}, "settings:direct_pointers_off"
 
-    # 3b) Press Space to Send voice mode
+    # 3b) Listening mode: live, push to talk, or space to send
+    if re.match(
+        r"^(?:enable|turn on|use|switch to|start)\s+(?:the\s+)?push\s+to\s+talk(?:\s+mode)?$",
+        norm,
+    ):
+        return "settings.update", {"key": "listen_mode", "value": "push_to_talk"}, "settings:push_to_talk"
+    if re.match(
+        r"^(?:enable|turn on|use|switch to)\s+(?:the\s+)?live(?:\s+listening)?(?:\s+mode)?$",
+        norm,
+    ):
+        return "settings.update", {"key": "listen_mode", "value": "live"}, "settings:live_mode"
+
+    # 3c) Press Space to Send voice mode
     if (
         re.match(
             r"^(?:enable|turn on|activate|use|require|switch\s+to)\s+(?:the\s+)?(?:press(?:ing)?\s+)?(?:the\s+)?space(?:\s*bar)?\s+to\s+send(?:\s+(?:voice|input|mode))?$",
@@ -503,6 +629,10 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
         "clear timers", "delete timer", "delete all timers",
     ):
         return "timer.cancel", {}, "builtin:timer_cancel"
+
+    phone = _resolve_phone_command(norm)
+    if phone is not None:
+        return phone
 
     # --- Desktop ---
     if norm in (

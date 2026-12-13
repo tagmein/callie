@@ -20,6 +20,7 @@ import numpy as np
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk
 
+from callie.about import build_about_report, needs_about_tool, tree_about_topic
 from callie.audio import (
     FRAME_SAMPLES,
     SAMPLE_RATE,
@@ -32,18 +33,23 @@ from callie.audio import (
 )
 from callie.builtin_commands import CommandContext
 from callie.config import ConfigManager
+from callie.ollama_binary import resolve_ollama_binary, version_supports_qwen35
 from callie.daemon import CallieDaemon
-from callie.decision_tree import evaluate_decision_tree, parse_spoken_duration_seconds
+from callie.decision_tree import evaluate_decision_tree, parse_spoken_duration_seconds, resolve_builtin_command
 from callie.llm_client import LLMClient, _extract_tool_calls, _parse_tool_arguments, _strip_tool_messages, strip_thinking
 from callie.memory import MEMORY_TOOL_NAMES, MemoryStore, execute_memory_tool
 from callie.registry import RegistryStore
 from callie.router import (
     HybridRouter,
+    RouteResult,
     _classify_memory_intent,
     _extract_fallback_memory_save,
+    _parse_memory_revision,
     _polish_spoken_reply,
     _reply_claims_unexecuted_memory_write,
+    _revised_memory_text,
 )
+from callie.story import is_story_request, is_story_stop_phrase, story_is_aside, story_topic
 from callie.stt import DEFAULT_STT_PROMPT, STTConfig, STTResult, compute_adaptive_audio_ctx, filter_whisper_hallucination
 from callie.stt_benchmark import (
     BENCHMARK_PROMPTS,
@@ -58,9 +64,9 @@ from callie.stt_benchmark import (
 from callie.tts import CallieTTSEngine, clean_text_for_speech
 from callie.ui.commands_dialog import CommandsSettingsWindow
 from callie.ui.ipc import CallieIPCClient
-from callie.ui.transcript_window import decide_transcript_key_action
+from callie.ui.transcript_window import decide_transcript_key_action, decide_transcript_key_release
 from callie.voices import list_voices_with_status, resolve_voice_hint
-from callie.wake import detect_wake, is_wake_token, strip_trailing_vocative_wake
+from callie.wake import detect_wake, greeting_without_command, is_wake_token, strip_trailing_vocative_wake
 
 
 class _MockOpenAIState:
@@ -221,6 +227,91 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         for non_wake in ("call me tomorrow", "really good idea", "daily summary", "what's the time"):
             self.assertFalse(detect_wake(non_wake).matched, f"Unexpected wake on {non_wake!r}")
 
+        self.assertEqual(greeting_without_command("Hello, Callie."), "Hello")
+        self.assertEqual(greeting_without_command("Hey there, Kaly"), "Hey there")
+        self.assertEqual(greeting_without_command("Callie"), "")
+        self.assertEqual(greeting_without_command("Hey Callie, what's the time?"), "")
+
+    def test_ollama_binary_choice_prefers_a_qwen35_capable_binary(self) -> None:
+        binaries = [
+            {"path": "/usr/bin/ollama", "version": "0.24.0", "qwen35": False},
+            {"path": "/usr/local/bin/ollama", "version": "0.40.22", "qwen35": True},
+        ]
+        self.assertFalse(version_supports_qwen35("0.24.0"))
+        self.assertTrue(version_supports_qwen35("0.30.0"))
+        self.assertEqual(resolve_ollama_binary("", binaries), "/usr/local/bin/ollama")
+        self.assertEqual(resolve_ollama_binary("/usr/bin/ollama", binaries), "/usr/bin/ollama")
+        fake = Path(self._tmp.name) / "ollama"
+        fake.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake.chmod(0o755)
+        self.cfg_mgr.update({"ollama_binary": str(fake)})
+        self.assertEqual(self.cfg_mgr.get_value("ollama_binary"), str(fake))
+        self.cfg_mgr.update({"ollama_binary": "/no/such/ollama"})
+        self.assertEqual(self.cfg_mgr.get_value("ollama_binary"), str(fake))
+        self.cfg_mgr.update({"ollama_binary": "auto"})
+        self.assertEqual(self.cfg_mgr.get_value("ollama_binary"), "")
+
+    async def test_speech_holds_off_auto_sleep(self) -> None:
+        await self.daemon.set_call_state("connected")
+        self.cfg_mgr._data["sleep_timeout_sec"] = 0.25
+        self.daemon.audio.vad._in_speech = True
+        self.daemon._reset_activity_timer()
+        await asyncio.sleep(0.45)
+        self.assertEqual(self.daemon.call_state, "connected")
+        self.daemon.audio.vad._in_speech = False
+        self.daemon._reset_activity_timer()
+        await asyncio.sleep(0.45)
+        self.assertEqual(self.daemon.call_state, "sleep")
+
+    async def test_greeting_addressed_to_callie_is_answered(self) -> None:
+        seen: list[str] = []
+        states: list[str] = []
+
+        async def fake_route(text: str, allow_pointer_lookup: bool = True) -> RouteResult:
+            del allow_pointer_lookup
+            seen.append(text)
+            states.append(self.daemon.processing_state)
+            return RouteResult("Hi there.", "Hi there.", "decision+llm", "LLM", 1.0)
+
+        self.daemon.router.route = fake_route  # type: ignore[method-assign]
+        await self.daemon.set_call_state("connected")
+        res = await self.daemon.process_utterance("Hello, Callie.", source="mic", speak=False)
+        self.assertEqual(seen, ["Hello"])
+        self.assertEqual(states, ["thinking"])
+        self.assertEqual(res.get("spoken_text"), "Hi there.")
+        self.assertIsNone(res.get("woke"))
+        self.assertEqual(self.daemon.processing_state, "idle")
+
+        bare = await self.daemon.process_utterance("Callie", source="mic", speak=False)
+        self.assertTrue(bare.get("woke"))
+        self.assertEqual(seen, ["Hello"])
+
+    async def test_about_callie_is_live_and_not_a_model_guess(self) -> None:
+        self.assertEqual(tree_about_topic("how does your speech recognition work"), "speech")
+        self.assertEqual(tree_about_topic("What can you tell me about yourself?"), "overview")
+        self.assertEqual(tree_about_topic("Do you have an about Callie tool?"), "overview")
+        self.assertIsNone(tree_about_topic("what model am I using"))
+        self.assertIsNone(tree_about_topic("what are you doing"))
+        self.assertTrue(needs_about_tool("explain how whisper fits into you"))
+        self.assertFalse(needs_about_tool("enable thinking"))
+
+        await self.daemon.set_call_state("connected")
+        res = await self.daemon.process_utterance(
+            "how does your speech recognition work",
+            bypass_wake=True,
+            speak=False,
+        )
+        self.assertEqual(res["tier"], "tree")
+        self.assertIn("Whisper", res["spoken_text"])
+        self.assertIn("pywhispercpp", res["display_text"])
+
+        report = build_about_report(self.daemon.cmd_ctx, "runtime")
+        runtime = report["runtime"]
+        self.assertEqual(runtime["active_model_id"], self.cfg_mgr.get_value("active_model_id"))
+        self.assertIn("100 millisecond", runtime["hardware"]["cpu_sample"])
+        self.assertIsInstance(runtime["hardware"]["cpu_percent_system"], float)
+        self.assertIn("whole machine", report["spoken"])
+
     # 2. Tri-state machine + auto-sleep + direct_pointers_in_sleep setting
     async def test_tristate_and_auto_sleep_and_sleep_pointer_setting(self) -> None:
         self.assertEqual(self.daemon.call_state, "disconnected")
@@ -239,10 +330,18 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.45)
         self.assertEqual(self.daemon.call_state, "sleep")
 
-        # In Sleep with direct_pointers_in_sleep=False, non-wake speech and pointers are ignored
+        # A sentence just after automatic sleep is still part of the conversation.
+        res_follow = await self.daemon.process_utterance("What's the time", source="mic", bypass_wake=False, speak=False)
+        self.assertFalse(res_follow.get("ignored", False))
+        self.assertEqual(self.daemon.call_state, "connected")
+        self.assertIn(":", res_follow["spoken_text"])
+
+        # Explicit sleep still ignores non-wake speech, including pointers.
+        await self.daemon.set_call_state("sleep", reason="manual")
         res_ignored = await self.daemon.process_utterance("buckaboo", source="mic", bypass_wake=False, speak=False)
         self.assertTrue(res_ignored.get("ignored"))
         self.assertEqual(self.daemon.call_state, "sleep")
+        self.assertEqual(self.daemon._transcript_history[-1]["meta"], "Asleep — say Callie")
 
         # Saying "Callie" reactivates into Connected
         res_wake = await self.daemon.process_utterance("Callie", source="mic", bypass_wake=False, speak=False)
@@ -326,6 +425,29 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         r_earcon = await self.daemon.process_utterance("enable audio feedback", bypass_wake=True, speak=False)
         self.assertTrue(r_earcon["ok"])
         self.assertTrue(self.cfg_mgr.get_value("earcons_enabled"))
+
+        r_think = await self.daemon.process_utterance("enable thinking", bypass_wake=True, speak=False)
+        self.assertTrue(r_think["ok"])
+        self.assertIn("enabled", r_think["spoken_text"].lower())
+        self.assertTrue(self.cfg_mgr.get_value("thinking_enabled"))
+
+        r_think_off = await self.daemon.process_utterance("disable thinking", bypass_wake=True, speak=False)
+        self.assertTrue(r_think_off["ok"])
+        self.assertFalse(self.cfg_mgr.get_value("thinking_enabled"))
+
+        models = self.cfg_mgr.get()["models"]
+        for model in models:
+            if model.get("model_name") == "smollm:1.7b" or model.get("id") == "ollama:qwen3:0.6b":
+                model["supports_thinking"] = False
+                model["id"] = "ollama:smollm:1.7b"
+                model["model_name"] = "smollm:1.7b"
+                model["label"] = "Custom · smollm:1.7b"
+                break
+        self.cfg_mgr.update({"models": models})
+        self.cfg_mgr.set_active_model("ollama:smollm:1.7b")
+        r_blocked = await self.daemon.process_utterance("enable thinking", bypass_wake=True, speak=False)
+        self.assertIn("does not support thinking", r_blocked["spoken_text"])
+        self.assertFalse(self.cfg_mgr.get_value("thinking_enabled"))
 
     # 4b. Neural voice catalog, voice switching, and real Piper ONNX WAV synthesis
     async def test_piper_voice_catalog_and_wav_synthesis(self) -> None:
@@ -883,6 +1005,150 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
             srv.shutdown()
             srv.server_close()
 
+    async def test_push_to_talk_records_only_the_held_clip(self) -> None:
+        from callie.stt import STTResult
+
+        await self.daemon.set_call_state("connected")
+        switched = await self.daemon.process_utterance("switch to push to talk", bypass_wake=True, speak=False)
+        self.assertIn("push to talk", switched["spoken_text"].lower())
+        self.assertEqual(self.cfg_mgr.get_value("listen_mode"), "push_to_talk")
+        self.assertFalse(self.cfg_mgr.get_value("space_to_send"))
+        self.assertFalse(self.daemon.audio.vad_enabled)
+
+        calls: list[int] = []
+
+        def _blocked(*_args, **_kwargs):
+            calls.append(1)
+            return STTResult(text="hello from the room", raw_text="hello from the room", confidence=0.9)
+
+        self.daemon.stt.transcribe_result = _blocked
+        await self.daemon._on_utterance_audio(np.ones(16000, dtype=np.float32))
+        self.assertEqual(calls, [])
+
+        started = await self.daemon.begin_push_to_talk()
+        self.assertTrue(started["ok"])
+        self.assertTrue(started["status"]["ptt_holding"])
+        self.daemon.audio._raw_frames = [np.ones(800, dtype=np.float32) * 0.1]
+        short = await self.daemon.end_push_to_talk(speak=False)
+        self.assertTrue(short.get("ignored"))
+        self.assertEqual(short.get("reason"), "too_short")
+        self.assertEqual(calls, [])
+
+        started = await self.daemon.begin_push_to_talk()
+        self.assertTrue(started["ok"])
+        self.daemon.audio._raw_frames = [np.ones(8000, dtype=np.float32) * 0.2]
+
+        def _held(audio, _prompt=None):
+            calls.append(int(audio.size))
+            return STTResult(text="what time is it", raw_text="what time is it", confidence=0.95)
+
+        self.daemon.stt.transcribe_result = _held
+        sent = await self.daemon.end_push_to_talk(speak=False)
+        self.assertTrue(sent["ok"])
+        self.assertIn(":", sent["spoken_text"])
+        self.assertEqual(calls, [8000])
+        self.assertFalse(self.daemon.audio.is_raw_capturing)
+        self.assertFalse(self.daemon.get_status_snapshot()["ptt_holding"])
+
+        live = await self.daemon.process_utterance("switch to live mode", bypass_wake=True, speak=False)
+        self.assertIn("live", live["spoken_text"].lower())
+        self.assertEqual(self.cfg_mgr.get_value("listen_mode"), "live")
+        self.assertTrue(self.daemon.audio.vad_enabled)
+
+    async def test_output_card_appears_before_generation_and_open_heals_user_message(self) -> None:
+        from callie.llm_client import LLMResponse
+
+        await self.daemon.set_call_state("connected")
+        seen: list[list[dict[str, Any]]] = []
+
+        async def _chat(*_args, **_kwargs):
+            seen.append([dict(item) for item in self.daemon._transcript_history])
+            return LLMResponse(
+                text="Hello from Callie.",
+                model_id="test",
+                model_label="Test model",
+                provider_kind="ollama",
+                latency_ms=1.0,
+            )
+
+        self.daemon.llm.chat = _chat  # type: ignore[method-assign]
+        replied = await self.daemon.process_utterance("hello", bypass_wake=True, speak=False)
+        self.assertEqual(replied["spoken_text"], "Hello from Callie.")
+        self.assertTrue(seen)
+        self.assertTrue(any(item.get("pending") and item.get("role") == "output" for item in seen[0]))
+        outputs = [item for item in self.daemon._transcript_history if item.get("role") == "output"]
+        self.assertEqual(len(outputs), 1)
+        self.assertFalse(outputs[0].get("pending"))
+        self.assertEqual(outputs[0]["text"], "Hello from Callie.")
+
+        timed = await self.daemon.process_utterance("what time is it", bypass_wake=True, speak=False)
+        self.assertIn(":", timed["spoken_text"])
+        self.assertFalse(any(item.get("pending") for item in self.daemon._transcript_history))
+
+        calls = {"n": 0}
+
+        async def _flaky(*_args, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("slow")
+            return LLMResponse(
+                text="Recovered reply.",
+                model_id="test",
+                model_label="Test model",
+                provider_kind="ollama",
+                latency_ms=1.0,
+            )
+
+        self.daemon.llm.chat = _flaky  # type: ignore[method-assign]
+        recovered = await self.daemon.process_utterance("hello", bypass_wake=True, speak=False)
+        self.assertEqual(recovered["spoken_text"], "Recovered reply.")
+        self.assertEqual(calls["n"], 2)
+
+        self.daemon._transcript_history.clear()
+        self.daemon._healed_ids.clear()
+        self.daemon._transcript_history.append({
+            "id": "t80",
+            "role": "input",
+            "text": "what time is it",
+            "reply_text": "what time is it",
+            "expects_reply": True,
+            "meta": "Text Input",
+            "timestamp": "12:00:00",
+        })
+        sub_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sub_sock.connect(str(self.sock_path))
+        sub_sock.sendall((json.dumps({"cmd": "SUBSCRIBE"}) + "\n").encode("utf-8"))
+        try:
+            for _ in range(40):
+                last = self.daemon._transcript_history[-1]
+                if last.get("role") == "output" and ":" in str(last.get("text")):
+                    break
+                await asyncio.sleep(0.05)
+            last = self.daemon._transcript_history[-1]
+            self.assertEqual(last.get("role"), "output")
+            self.assertIn(":", str(last.get("text")))
+            inputs = [item for item in self.daemon._transcript_history if item.get("role") == "input"]
+            self.assertEqual(len(inputs), 1)
+        finally:
+            sub_sock.close()
+
+        self.daemon._transcript_history.append({
+            "id": "t81",
+            "role": "input",
+            "text": "Callie",
+            "meta": "Wake refresh",
+            "expects_reply": False,
+            "timestamp": "12:00:01",
+        })
+        sub_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sub_sock.connect(str(self.sock_path))
+        sub_sock.sendall((json.dumps({"cmd": "SUBSCRIBE"}) + "\n").encode("utf-8"))
+        try:
+            await asyncio.sleep(0.2)
+            self.assertEqual(self.daemon._transcript_history[-1]["id"], "t81")
+        finally:
+            sub_sock.close()
+
     # 13. Transcript window keybinding decision logic (window-scoped Space / Escape)
     def test_transcript_key_action_decisions(self) -> None:
         # Space commits when mode on, connected, idle, not in text entry, no modifiers
@@ -974,6 +1240,50 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 in_editable=False, space_to_send=True,
                 call_state="connected", processing_state="speaking",
                 has_draft_or_partial=True,
+            ),
+        )
+        # Push to talk starts on Space down and stops on release. Repeats are consumed.
+        self.assertEqual(
+            decide_transcript_key_action(
+                Gdk.KEY_space, 0,
+                in_editable=False, space_to_send=False, listen_mode="push_to_talk",
+                call_state="connected", processing_state="idle",
+                has_draft_or_partial=False, ptt_holding=False,
+            ),
+            "ptt_start",
+        )
+        self.assertEqual(
+            decide_transcript_key_action(
+                Gdk.KEY_space, 0,
+                in_editable=False, space_to_send=False, listen_mode="push_to_talk",
+                call_state="connected", processing_state="idle",
+                has_draft_or_partial=False, ptt_holding=True,
+            ),
+            "consume",
+        )
+        self.assertEqual(
+            decide_transcript_key_release(
+                Gdk.KEY_space, 0,
+                in_editable=False, space_to_send=False, listen_mode="push_to_talk",
+                ptt_holding=True,
+            ),
+            "ptt_stop",
+        )
+        self.assertEqual(
+            decide_transcript_key_action(
+                Gdk.KEY_Escape, 0,
+                in_editable=False, space_to_send=False, listen_mode="push_to_talk",
+                call_state="connected", processing_state="idle",
+                has_draft_or_partial=False, ptt_holding=True,
+            ),
+            "ptt_cancel",
+        )
+        self.assertIsNone(
+            decide_transcript_key_action(
+                Gdk.KEY_space, 0,
+                in_editable=False, space_to_send=False, listen_mode="live",
+                call_state="connected", processing_state="idle",
+                has_draft_or_partial=False,
             ),
         )
 
@@ -1486,6 +1796,26 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(mock_state.calls), 2)
                 req1, req2 = mock_state.calls
                 self.assertIn("tools", req1)
+                self.assertIs(req1.get("think"), False)
+                cfg.update({"thinking_enabled": True})
+                await router.route("Tell me a joke about penguins")
+                self.assertIs(mock_state.calls[-1].get("think"), True)
+
+                cfg.set_active_model("ollama:qwen3.5:4b")
+                cfg.update({"thinking_enabled": False})
+                mock_state.calls.clear()
+                joke = await router.route("Tell me a joke about penguins")
+                self.assertIn("Ollama reply", joke.spoken_text)
+                qwen_req = mock_state.calls[-1]
+                self.assertNotIn("tools", qwen_req)
+                self.assertIs(qwen_req.get("think"), False)
+                self.assertLessEqual(qwen_req["options"]["num_predict"], 96)
+                self.assertLess(len(qwen_req["messages"][0]["content"]), 1200)
+                cfg.set_active_model("ollama:qwen3:4b-instruct")
+                self.assertGreater(
+                    len(router._build_voice_system_prompt("hello")),
+                    len(qwen_req["messages"][0]["content"]),
+                )
                 assist_msg = req2["messages"][-2]
                 tool_msg = req2["messages"][-1]
                 self.assertEqual(assist_msg["role"], "assistant")
@@ -1496,6 +1826,259 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    async def test_voice_submit_delay_is_configurable_and_joins_follow_on_speech(self) -> None:
+        hit = resolve_builtin_command("set voice delay to 500 milliseconds")
+        assert hit is not None
+        self.assertEqual(hit[1]["value"], 500)
+        hit = resolve_builtin_command("set the submit delay to 1.5 seconds")
+        assert hit is not None
+        self.assertEqual(hit[1]["value"], 1500)
+        hit = resolve_builtin_command("turn off voice delay")
+        assert hit is not None
+        self.assertEqual(hit[1]["value"], 0)
+
+        await self.daemon.set_call_state("connected")
+        spoken = await self.daemon.process_utterance(
+            "set voice delay to 1 second",
+            bypass_wake=True,
+            speak=False,
+        )
+        self.assertIn("1 second", spoken["spoken_text"])
+        self.assertEqual(self.cfg_mgr.get_value("voice_submit_delay_ms"), 1000)
+
+        sent: list[str] = []
+
+        async def capture(text: str, source: str = "mic", bypass_wake: bool = False, speak: bool = True, force_send: bool = False) -> dict[str, Any]:
+            del source, bypass_wake, speak, force_send
+            sent.append(text)
+            return {"ok": True, "spoken_text": "ok"}
+
+        self.daemon.process_utterance = capture  # type: ignore[method-assign]
+        self.cfg_mgr.update({"voice_submit_delay_ms": 80})
+        await self.daemon._hold_mic_utterance("hello")
+        await asyncio.sleep(0.03)
+        self.assertEqual(sent, [])
+        await self.daemon._hold_mic_utterance("there")
+        await asyncio.sleep(0.15)
+        self.assertEqual(sent, ["hello there"])
+
+        self.daemon.audio.vad._in_speech = True
+        await self.daemon._hold_mic_utterance("still")
+        await asyncio.sleep(0.12)
+        self.assertEqual(sent, ["hello there"])
+        self.daemon.audio.vad._in_speech = False
+        await asyncio.sleep(0.12)
+        self.assertEqual(sent, ["hello there", "still"])
+
+    async def test_story_loop_starts_and_stops(self) -> None:
+        self.assertFalse(is_story_request("Tell me a joke about penguins"))
+        self.assertTrue(is_story_request("Tell me a short story about a bear"))
+        self.assertTrue(is_story_request("Tony a short story about a bear"))
+        self.assertEqual(story_topic("Tell me a short story about a bear"), "a bear")
+        self.assertTrue(is_story_stop_phrase("stop the story"))
+        self.assertTrue(story_is_aside("I stopped it because I didn't want to use up your time."))
+        self.assertFalse(story_is_aside("The keeper lit the lamp and watched the tide."))
+
+        mock_state = _MockOpenAIState()
+        mock_state.tool_responses = [
+            {"content": "Once there was a bear who loved bread."},
+            {"content": "He met a squirrel under a mushroom."},
+            {
+                "content": "They shared the loaf. The end.",
+                "tool_calls": [{"function": {"name": "stop_story", "arguments": {"reason": "ending"}}}],
+            },
+            {"content": "This part should never be requested."},
+        ]
+        srv, base_url = _start_mock_ollama_server(mock_state)
+        try:
+            self.cfg_mgr.upsert_provider({
+                "id": "ollama",
+                "name": "Mock Ollama",
+                "kind": "ollama",
+                "base_url": base_url,
+                "api_key": "",
+            })
+            self.cfg_mgr.set_active_model("ollama:qwen3.5:4b")
+            await self.daemon.set_call_state("connected")
+            result = await self.daemon.process_utterance(
+                "Tell me a short story about a bear",
+                bypass_wake=True,
+                speak=False,
+            )
+            self.assertIn("start_story", result["route_label"])
+            self.assertIn("stop_story", result["route_label"])
+            self.assertIn("Once there was a bear who loved bread.", result["spoken_text"])
+            self.assertIn("He met a squirrel under a mushroom.", result["spoken_text"])
+            self.assertIn("They shared the loaf.", result["spoken_text"])
+            self.assertNotIn("should never be requested", result["spoken_text"])
+            self.assertEqual(len(mock_state.calls), 3)
+            self.assertEqual(
+                [t["function"]["name"] for t in mock_state.calls[0]["tools"]],
+                ["start_story"],
+            )
+            self.assertNotIn("tools", mock_state.calls[1])
+            self.assertNotIn("stop_story", mock_state.calls[1]["messages"][0]["content"])
+            self.assertEqual(
+                [t["function"]["name"] for t in mock_state.calls[2]["tools"]],
+                ["stop_story"],
+            )
+            self.assertIn("stop_story", mock_state.calls[2]["messages"][0]["content"])
+            self.assertEqual(
+                sum(1 for item in self.daemon._transcript_history if "loved bread" in item.get("text", "")),
+                1,
+            )
+            self.assertGreater(mock_state.calls[0]["options"]["num_predict"], 96)
+            transcript = [item["text"] for item in self.daemon._transcript_history]
+            self.assertTrue(any(text.startswith("Started a story") for text in transcript))
+            self.assertIn("Once there was a bear who loved bread.", transcript)
+            names = [tc["name"] for tc in result["tool_calls"]]
+            self.assertEqual(names[0], "start_story")
+            self.assertEqual(names[-1], "stop_story")
+
+            mock_state.calls.clear()
+            mock_state.tool_responses = [
+                {"content": "The bear and the squirrel walked home."},
+                {
+                    "content": "They slept. The end.",
+                    "tool_calls": [{"function": {"name": "stop_story", "arguments": {}}}],
+                },
+            ]
+            more = await self.daemon.process_utterance(
+                "And then what happened?",
+                bypass_wake=True,
+                speak=False,
+            )
+            self.assertIn("walked home", more["spoken_text"])
+            self.assertNotIn("loved bread", more["spoken_text"])
+            self.assertEqual(len(mock_state.calls), 2)
+            self.assertEqual(mock_state.calls[0]["tools"][0]["function"]["name"], "stop_story")
+
+            mock_state.calls.clear()
+            mock_state.tool_responses = [{"content": "And the bear walked on."} for _ in range(25)]
+            capped = await self.daemon.router.route("Tell me a story about a fox")
+            self.assertEqual(len(mock_state.calls), 20)
+            self.assertEqual(capped.spoken_text.count("And the bear walked on."), 20)
+            self.assertIn("as far as this story goes", capped.spoken_text)
+            self.assertEqual(capped.tool_calls[-1]["name"], "stop_story")
+            self.assertEqual(capped.tool_calls[-1]["arguments"]["reason"], "max_rounds")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    async def test_story_keeps_going_when_the_model_stops_immediately(self) -> None:
+        mock_state = _MockOpenAIState()
+        mock_state.tool_responses = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "start_story", "arguments": {"topic": "a lost dog"}}},
+                    {"function": {"name": "stop_story", "arguments": {"reason": "ending"}}},
+                ],
+            },
+            {"content": "I stopped it because I didn't want to use up your time."},
+            {"content": "A small dog slipped into the dark woods."},
+            {"content": "She followed the creek home. The end."},
+            {"content": "", "tool_calls": [{"function": {"name": "stop_story", "arguments": {}}}]},
+            {"content": "", "tool_calls": [{"function": {"name": "stop_story", "arguments": {}}}]},
+        ]
+        srv, base_url = _start_mock_ollama_server(mock_state)
+        try:
+            self.cfg_mgr.upsert_provider({
+                "id": "ollama",
+                "name": "Mock Ollama",
+                "kind": "ollama",
+                "base_url": base_url,
+                "api_key": "",
+            })
+            self.cfg_mgr.set_active_model("ollama:qwen3.5:4b")
+            await self.daemon.set_call_state("connected")
+            result = await self.daemon.process_utterance(
+                "Tell me a story about a lost dog",
+                bypass_wake=True,
+                speak=False,
+            )
+            self.assertIn("slipped into the dark woods", result["spoken_text"])
+            self.assertIn("followed the creek home", result["spoken_text"])
+            self.assertNotIn("use up your time", result["spoken_text"])
+            self.assertNotIn("That's the end", result["spoken_text"])
+            self.assertEqual(
+                [t["function"]["name"] for t in mock_state.calls[0]["tools"]],
+                ["start_story"],
+            )
+            self.assertNotIn("tools", mock_state.calls[1])
+            names = [tc["name"] for tc in result["tool_calls"]]
+            self.assertEqual(names[0], "start_story")
+            self.assertEqual(names[-1], "stop_story")
+            self.assertEqual(result["tool_calls"][0]["arguments"]["topic"], "a lost dog")
+            pending = [item for item in self.daemon._transcript_history if item.get("pending")]
+            self.assertEqual(pending, [])
+            outputs = [item["text"] for item in self.daemon._transcript_history if item.get("role") == "output"]
+            self.assertTrue(any("dark woods" in text for text in outputs))
+            self.assertNotIn("…", outputs)
+
+            mock_state.calls.clear()
+            mock_state.tool_responses = [
+                {"content": "", "tool_calls": [{"function": {"name": "start_story", "arguments": {"topic": "a rock"}}}]},
+                {"content": ""},
+                {"content": ""},
+            ]
+            blank = await self.daemon.process_utterance(
+                "Tell me a story about a rock",
+                bypass_wake=True,
+                speak=False,
+            )
+            self.assertIn("couldn't start the story", blank["spoken_text"])
+            self.assertFalse(any(item.get("pending") for item in self.daemon._transcript_history))
+            self.assertTrue(
+                any("couldn't start the story" in item.get("text", "") for item in self.daemon._transcript_history)
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    async def test_explicit_memory_edit_updates_the_store(self) -> None:
+        self.daemon.memories.save_memory("Nate is working on the English", source="tool")
+        await self.daemon.set_call_state("connected")
+        revised = await self.daemon.process_utterance(
+            "Can you fix the English memory to say English Navy?",
+            bypass_wake=True,
+            speak=False,
+        )
+        self.assertIn("update_memory", revised["route_label"])
+        self.assertIn("English Navy", revised["spoken_text"])
+        self.assertNotIn("haven't saved", revised["spoken_text"])
+        self.assertEqual(
+            self.daemon.memories.list_memories(limit=5)[0]["content"],
+            "Nate is working on the English Navy",
+        )
+        checked = await self.daemon.process_utterance(
+            "Did you update the memory?",
+            bypass_wake=True,
+            speak=False,
+        )
+        self.assertIn("search_memories", checked["route_label"])
+        self.assertIn("English Navy", checked["spoken_text"])
+        self.assertNotIn("just saved", checked["spoken_text"].lower())
+
+        self.daemon.memories.update_memory("mem_1", content="Nate is working on the English")
+        self.daemon.router.history.append({
+            "role": "assistant",
+            "content": (
+                "I haven't saved that to your memories yet. "
+                "Please tell me what you'd like me to remember and I'll store it."
+            ),
+        })
+        followed = await self.daemon.process_utterance(
+            "Nate is working on the English Navy.",
+            bypass_wake=True,
+            speak=False,
+        )
+        self.assertIn("update_memory", followed["route_label"])
+        self.assertEqual(
+            self.daemon.memories.get_memory("mem_1")["content"],
+            "Nate is working on the English Navy",
+        )
 
     # 18. Memory write verification: RAM collision, hallucinated save nudge, Turn 8 deferred promise, fallback & negations
     async def test_memory_write_verification_and_screenshot_regressions(self) -> None:
@@ -1518,6 +2101,29 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "Hmm, looks like I didn't save it after all. My bad—I'll fix that right away. Let me store your address properly now."
             )
         )
+        self.assertTrue(
+            _reply_claims_unexecuted_memory_write(
+                "I've just saved that Nate is working on the English Navy to your memories. Thanks for checking!"
+            )
+        )
+        self.assertTrue(
+            _reply_claims_unexecuted_memory_write(
+                "Got it, Nate is working on the English Navy now. Is there anything else you'd like me to remember or talk about?"
+            )
+        )
+        self.assertEqual(
+            _parse_memory_revision("Can you fix the English memory to say English Navy?"),
+            ("English", "English Navy"),
+        )
+        self.assertEqual(
+            _revised_memory_text("Nate is working on the English", "English", "English Navy"),
+            "Nate is working on the English Navy",
+        )
+        self.assertEqual(
+            _classify_memory_intent("Can you fix the English memory to say English Navy?"),
+            "mutate",
+        )
+        self.assertEqual(_classify_memory_intent("Did you update the memory?"), "read")
 
         # Intent classification
         self.assertEqual(

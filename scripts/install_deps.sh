@@ -2,7 +2,6 @@
 set -euo pipefail
 
 PKGS=(
-    ollama
     python3-pywhispercpp
     python3-numpy
     python3-onnxruntime
@@ -18,6 +17,7 @@ PKGS=(
     pipewire-utils
     wireplumber
     curl
+    android-tools
 )
 
 MISSING=()
@@ -27,17 +27,49 @@ for pkg in "${PKGS[@]}"; do
     fi
 done
 
-for opt_pkg in ollama-base ollama-vulkan; do
-    if ! rpm -q "$opt_pkg" >/dev/null 2>&1 && dnf info -q "$opt_pkg" >/dev/null 2>&1; then
-        MISSING+=("$opt_pkg")
-    fi
-done
-
 if (( ${#MISSING[@]} > 0 )); then
     echo "Installing missing Fedora packages: ${MISSING[*]}"
     pkexec dnf install -y --repo=fedora --repo=updates "${MISSING[@]}"
 else
     echo "All required Fedora packages are already installed."
+fi
+
+# qwen3.5 library builds set requires=0.30.0. Fedora 45 ships Ollama 0.24.0,
+# which answers those pulls with HTTP 412. Rawhide's ollama packages are a
+# closed set (ollama, ollama-base, ollama-rocm, ollama-vulkan) and do not
+# pull the rest of Rawhide.
+OLLAMA_MIN="0.30.0"
+RAWHIDE_REPO="https://dl.fedoraproject.org/pub/fedora/linux/development/rawhide/Everything/x86_64/os/"
+
+ollama_client_version() {
+    local bin="$1"
+    [[ -x "$bin" ]] || return 1
+    OLLAMA_HOST=127.0.0.1:1 "$bin" --version 2>&1 | sed -n 's/.*client version is //p' | head -n 1
+}
+
+version_at_least() {
+    local ver="$1" min="$2" lowest
+    [[ "$ver" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || return 1
+    lowest="$(printf '%s\n%s\n' "$min" "$ver" | sort -V | head -n 1)"
+    [[ "$lowest" == "$min" ]]
+}
+
+echo "Checking Ollama (qwen3.5 needs ${OLLAMA_MIN} or newer)..."
+OLLAMA_VER="$(ollama_client_version /usr/bin/ollama || true)"
+if version_at_least "$OLLAMA_VER" "$OLLAMA_MIN"; then
+    echo "Distro Ollama ${OLLAMA_VER} can load qwen3.5."
+else
+    echo "Distro Ollama is ${OLLAMA_VER:-not installed}. Upgrading the Ollama packages from Fedora Rawhide..."
+    pkexec dnf install -y --setopt=install_weak_deps=False \
+        --repofrompath=rawhide,"${RAWHIDE_REPO}" \
+        --repo=rawhide \
+        ollama
+    OLLAMA_VER="$(ollama_client_version /usr/bin/ollama || true)"
+    if ! version_at_least "$OLLAMA_VER" "$OLLAMA_MIN"; then
+        echo "Ollama is still ${OLLAMA_VER:-missing} after the upgrade; qwen3.5 needs ${OLLAMA_MIN}." >&2
+        exit 1
+    fi
+    echo "Distro Ollama is now ${OLLAMA_VER}."
 fi
 
 MODEL_DIR="${HOME}/.local/share/callie/models/whisper"

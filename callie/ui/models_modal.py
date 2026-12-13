@@ -1,4 +1,4 @@
-"""Manage Available Models modal dialog (Local Ollama 5-tier spectrum + OpenAI-compatible URLs)."""
+"""Manage Available Models modal dialog (Local Ollama spectrum + OpenAI-compatible URLs)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
+from ..config import model_supports_thinking
+from ..ollama_binary import discover_ollama_binaries, resolve_ollama_binary
 from .ipc import CallieIPCClient
 
 
@@ -66,6 +68,17 @@ class ManageModelsWindow(Adw.Window):
             margin_end=16,
         )
         local_scroll.set_child(local_box)
+
+        server_group = Adw.PreferencesGroup(
+            title="Ollama Server",
+            description="Which ollama binary the local service starts. A change restarts that service.",
+        )
+        self._ollama_binary_combo = Adw.ComboRow(title="Server binary")
+        self._ollama_binary_ids: list[str] = []
+        self._setting_ollama_binary = False
+        self._ollama_binary_combo.connect("notify::selected", self._on_ollama_binary_selected)
+        server_group.add(self._ollama_binary_combo)
+        local_box.append(server_group)
 
         self._local_group = Adw.PreferencesGroup(
             title="Local Ollama Spectrum",
@@ -262,6 +275,45 @@ class ManageModelsWindow(Adw.Window):
             row = self._build_model_row(m, active_id, extra_sub=prov.get("base_url", ""), removable=True)
             self._remote_models_group.add(row)
             self._remote_model_rows.append(row)
+        self._sync_ollama_binary_combo()
+
+    def _sync_ollama_binary_combo(self) -> None:
+        binaries = discover_ollama_binaries()
+        auto_path = resolve_ollama_binary("", binaries)
+        auto_version = next((str(item["version"]) for item in binaries if item["path"] == auto_path), "")
+        auto_label = f"Auto — {auto_path}"
+        if auto_version:
+            auto_label += f" {auto_version}"
+        ids = [""]
+        labels = [auto_label]
+        for item in binaries:
+            version = str(item["version"] or "unknown version")
+            note = "" if item.get("qwen35") else ", too old for qwen3.5"
+            ids.append(str(item["path"]))
+            labels.append(f"{item['path']} — {version}{note}")
+        chosen = str((self._config or {}).get("ollama_binary") or "")
+        if chosen and chosen not in ids:
+            ids.append(chosen)
+            labels.append(chosen)
+        self._setting_ollama_binary = True
+        try:
+            if ids != self._ollama_binary_ids:
+                self._ollama_binary_combo.set_model(Gtk.StringList.new(labels))
+                self._ollama_binary_ids = ids
+            self._ollama_binary_combo.set_selected(ids.index(chosen) if chosen in ids else 0)
+        finally:
+            self._setting_ollama_binary = False
+
+    def _on_ollama_binary_selected(self, combo: Adw.ComboRow, _pspec: Any) -> None:
+        if self._setting_ollama_binary or not self._config:
+            return
+        index = combo.get_selected()
+        if index < 0 or index >= len(self._ollama_binary_ids):
+            return
+        chosen = self._ollama_binary_ids[index]
+        if chosen == str(self._config.get("ollama_binary") or ""):
+            return
+        self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": {"ollama_binary": chosen}})
 
     def _build_model_row(
         self,
@@ -342,10 +394,11 @@ class ManageModelsWindow(Adw.Window):
             "provider_id": "ollama",
             "model_name": model_name,
             "label": f"Custom · {model_name}",
-            "level": 6,
+            "level": 8,
             "tier_name": "Custom",
             "enabled_in_menu": True,
             "size_gb": size_gb,
+            "supports_thinking": model_supports_thinking({"model_name": model_name}),
             "disable_thinking": False,
             "num_ctx": 4096,
         })

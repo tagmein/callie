@@ -18,6 +18,13 @@ from .ipc import CallieIPCClient
 from .models_modal import ManageModelsWindow
 
 
+def _resolve_listen_mode(listen_mode: str, space_to_send: bool) -> str:
+    mode = (listen_mode or "").strip().lower()
+    if mode in ("live", "push_to_talk", "space_to_send"):
+        return mode
+    return "space_to_send" if space_to_send else "live"
+
+
 def decide_transcript_key_action(
     keyval: int,
     state_mask: int | Gdk.ModifierType,
@@ -28,10 +35,12 @@ def decide_transcript_key_action(
     processing_state: str,
     has_draft_or_partial: bool,
     commit_in_flight: bool = False,
+    listen_mode: str = "",
+    ptt_holding: bool = False,
 ) -> str | None:
     """Determine how TranscriptWindow should handle a key press.
 
-    Returns 'commit', 'discard', 'unfocus_entry', 'consume', or None.
+    Returns 'commit', 'discard', 'ptt_start', 'ptt_cancel', 'unfocus_entry', 'consume', or None.
     """
     ctrl_alt_super = (
         int(Gdk.ModifierType.CONTROL_MASK)
@@ -46,7 +55,17 @@ def decide_transcript_key_action(
             return "unfocus_entry"
         return None
 
-    if not space_to_send:
+    mode = _resolve_listen_mode(listen_mode, space_to_send)
+    if mode == "push_to_talk":
+        if keyval in (Gdk.KEY_space, Gdk.KEY_KP_Space):
+            if call_state == "connected" and processing_state == "idle":
+                return "consume" if ptt_holding else "ptt_start"
+            return None
+        if keyval == Gdk.KEY_Escape and ptt_holding:
+            return "ptt_cancel"
+        return None
+
+    if mode != "space_to_send":
         return None
 
     if keyval in (Gdk.KEY_space, Gdk.KEY_KP_Space):
@@ -58,6 +77,30 @@ def decide_transcript_key_action(
         return "discard"
 
     return None
+
+
+def decide_transcript_key_release(
+    keyval: int,
+    state_mask: int | Gdk.ModifierType,
+    *,
+    in_editable: bool,
+    space_to_send: bool,
+    listen_mode: str = "",
+    ptt_holding: bool = False,
+) -> str | None:
+    """Return 'ptt_stop' when a held Space key should end push-to-talk recording."""
+    ctrl_alt_super = (
+        int(Gdk.ModifierType.CONTROL_MASK)
+        | int(Gdk.ModifierType.ALT_MASK)
+        | int(Gdk.ModifierType.SUPER_MASK)
+    )
+    if int(state_mask) & ctrl_alt_super or in_editable:
+        return None
+    if _resolve_listen_mode(listen_mode, space_to_send) != "push_to_talk":
+        return None
+    if not ptt_holding or keyval not in (Gdk.KEY_space, Gdk.KEY_KP_Space):
+        return None
+    return "ptt_stop"
 
 
 class TranscriptWindow(Adw.ApplicationWindow):
@@ -81,7 +124,13 @@ class TranscriptWindow(Adw.ApplicationWindow):
         self._syncing_controls = False
         self._call_state: str = "disconnected"
         self._processing_state: str = "idle"
+        self._listen_mode: str = "live"
         self._space_to_send: bool = False
+        self._space_down: bool = False
+        self._ptt_holding: bool = False
+        self._entry_widgets: dict[str, tuple[Gtk.Label, Gtk.Label, Gtk.Widget]] = {}
+        self._pending_card: Gtk.Widget | None = None
+        self._thinking_supported: bool = False
         self._pending_draft_text: str = ""
         self._partial_text: str = ""
         self._commit_in_flight: bool = False
@@ -152,13 +201,39 @@ class TranscriptWindow(Adw.ApplicationWindow):
         state_box.append(self._btn_disconnected)
         ctrl_bar.append(state_box)
 
-        self._btn_space_mode = Gtk.ToggleButton(
-            label="Space to Send",
-            tooltip_text="Buffer voice input until you press Space in this window (Esc clears)",
+        listen_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, css_classes=["linked"])
+        self._btn_live = Gtk.ToggleButton(label="Live")
+        self._btn_push_to_talk = Gtk.ToggleButton(label="Push to Talk", group=self._btn_live)
+        self._btn_space_mode = Gtk.ToggleButton(label="Space to Send", group=self._btn_live)
+        self._btn_live.set_tooltip_text("Send each phrase as soon as you finish speaking")
+        self._btn_push_to_talk.set_tooltip_text(
+            "Hold Space in this window to record. Only that audio is sent"
         )
-        self._btn_space_mode.set_focus_on_click(False)
-        self._btn_space_mode.connect("toggled", self._on_space_mode_toggled)
-        ctrl_bar.append(self._btn_space_mode)
+        self._btn_space_mode.set_tooltip_text(
+            "Keep listening, then press Space to send the draft. Esc clears it"
+        )
+        for btn in (self._btn_live, self._btn_push_to_talk, self._btn_space_mode):
+            btn.set_focus_on_click(False)
+        self._btn_live.connect("toggled", lambda b: b.get_active() and self._set_listen_mode("live"))
+        self._btn_push_to_talk.connect(
+            "toggled", lambda b: b.get_active() and self._set_listen_mode("push_to_talk")
+        )
+        self._btn_space_mode.connect(
+            "toggled", lambda b: b.get_active() and self._set_listen_mode("space_to_send")
+        )
+        listen_box.append(self._btn_live)
+        listen_box.append(self._btn_push_to_talk)
+        listen_box.append(self._btn_space_mode)
+        ctrl_bar.append(listen_box)
+
+        self._btn_thinking = Gtk.ToggleButton(
+            label="Thinking",
+            tooltip_text="This model does not support thinking",
+            sensitive=False,
+        )
+        self._btn_thinking.set_focus_on_click(False)
+        self._btn_thinking.connect("toggled", self._on_thinking_toggled)
+        ctrl_bar.append(self._btn_thinking)
 
         # Mic input level meter
         self._level_bar = Gtk.LevelBar(
@@ -401,7 +476,9 @@ class TranscriptWindow(Adw.ApplicationWindow):
         key_ctrl = Gtk.EventControllerKey()
         key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", self._on_key_pressed)
+        key_ctrl.connect("key-released", self._on_key_released)
         self.add_controller(key_ctrl)
+        self.connect("notify::is-active", self._on_window_active)
 
     def open_models_modal(self) -> None:
         win = ManageModelsWindow(self.ipc, parent=self)
@@ -429,11 +506,15 @@ class TranscriptWindow(Adw.ApplicationWindow):
             return
         self.ipc.call_async({"cmd": "SET_STATE", "state": state})
 
-    def _on_space_mode_toggled(self, btn: Gtk.ToggleButton) -> None:
-        if self._syncing_controls:
+    def _set_listen_mode(self, mode: str) -> None:
+        if self._syncing_controls or mode == self._listen_mode:
             return
-        enabled = bool(btn.get_active())
-        self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": {"space_to_send": enabled}})
+        self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": {"listen_mode": mode}})
+
+    def _on_thinking_toggled(self, btn: Gtk.ToggleButton) -> None:
+        if self._syncing_controls or not self._thinking_supported:
+            return
+        self.ipc.call_async({"cmd": "UPDATE_CONFIG", "patch": {"thinking_enabled": bool(btn.get_active())}})
 
     def _is_editable_focused(self) -> bool:
         focus = self.get_focus()
@@ -459,6 +540,8 @@ class TranscriptWindow(Adw.ApplicationWindow):
             processing_state=self._processing_state,
             has_draft_or_partial=bool(self._pending_draft_text or self._partial_text),
             commit_in_flight=self._commit_in_flight,
+            listen_mode=self._listen_mode,
+            ptt_holding=self._space_down,
         )
         if action == "commit":
             self._commit_voice_draft()
@@ -466,12 +549,62 @@ class TranscriptWindow(Adw.ApplicationWindow):
         if action == "discard":
             self._discard_voice_draft()
             return True
+        if action == "ptt_start":
+            self._space_down = True
+            self._update_draft_banner()
+            self.ipc.call_async({"cmd": "PTT_BEGIN"}, self._on_ptt_begin_reply)
+            return True
+        if action == "ptt_cancel":
+            self._space_down = False
+            self._update_draft_banner()
+            self.ipc.call_async({"cmd": "PTT_CANCEL"}, self._on_ptt_reply)
+            return True
         if action == "unfocus_entry":
             self.set_focus(None)
             return True
         if action == "consume":
             return True
         return False
+
+    def _on_key_released(
+        self,
+        _controller: Gtk.EventControllerKey,
+        keyval: int,
+        _keycode: int,
+        state: Gdk.ModifierType,
+    ) -> bool:
+        action = decide_transcript_key_release(
+            keyval,
+            state,
+            in_editable=self._is_editable_focused(),
+            space_to_send=self._space_to_send,
+            listen_mode=self._listen_mode,
+            ptt_holding=self._space_down,
+        )
+        if action == "ptt_stop":
+            self._space_down = False
+            self._update_draft_banner()
+            self.ipc.call_async({"cmd": "PTT_END"}, self._on_ptt_reply)
+            return True
+        return False
+
+    def _on_window_active(self, *_args) -> None:
+        if self.is_active() or not self._space_down:
+            return
+        self._space_down = False
+        self._update_draft_banner()
+        self.ipc.call_async({"cmd": "PTT_END"}, self._on_ptt_reply)
+
+    def _on_ptt_begin_reply(self, res: dict[str, Any]) -> None:
+        if not res.get("ok"):
+            self._space_down = False
+        self._on_ptt_reply(res)
+
+    def _on_ptt_reply(self, res: dict[str, Any]) -> None:
+        if res.get("status"):
+            self._apply_status(res["status"])
+        else:
+            self._update_draft_banner()
 
     def _commit_voice_draft(self, *_args) -> None:
         if self._commit_in_flight:
@@ -501,9 +634,34 @@ class TranscriptWindow(Adw.ApplicationWindow):
         if res.get("status"):
             self._apply_status(res["status"])
 
+    def _sync_listen_buttons(self) -> None:
+        if self._listen_mode == "push_to_talk":
+            self._btn_push_to_talk.set_active(True)
+        elif self._listen_mode == "space_to_send":
+            self._btn_space_mode.set_active(True)
+        else:
+            self._btn_live.set_active(True)
+
     def _update_draft_banner(self) -> None:
         combined = " ".join(p for p in (self._pending_draft_text, self._partial_text) if p).strip()
+        ptt = self._listen_mode == "push_to_talk"
+        holding = self._space_down or self._ptt_holding
         show_draft = (self._space_to_send and self._call_state == "connected") or bool(self._pending_draft_text)
+        show_ptt = ptt and (self._call_state == "connected" or holding)
+        if show_ptt:
+            self._partial_revealer.set_reveal_child(False)
+            self._draft_revealer.set_reveal_child(True)
+            self._draft_send_btn.set_visible(False)
+            self._draft_discard_btn.set_visible(False)
+            if holding:
+                self._draft_status_label.set_text("Push to Talk — recording")
+                self._draft_body_label.set_text("Release Space to send this audio. Esc cancels.")
+            else:
+                self._draft_status_label.set_text("Push to Talk")
+                self._draft_body_label.set_text("Hold Space to record. Only the audio while Space is held is sent.")
+            return
+        self._draft_send_btn.set_visible(True)
+        self._draft_discard_btn.set_visible(True)
         if show_draft:
             self._partial_revealer.set_reveal_child(False)
             self._draft_revealer.set_reveal_child(True)
@@ -549,6 +707,8 @@ class TranscriptWindow(Adw.ApplicationWindow):
         self.ipc.call_async({"cmd": "SEND_TEXT", "text": txt, "bypass_wake": True, "speak": True})
 
     def _clear_feed(self, *_args) -> None:
+        self._entry_widgets.clear()
+        self._pending_card = None
         child = self._feed_box.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
@@ -569,6 +729,8 @@ class TranscriptWindow(Adw.ApplicationWindow):
                     text=item.get("text", ""),
                     meta=item.get("meta", ""),
                     timestamp=item.get("timestamp", ""),
+                    entry_id=str(item.get("id") or ""),
+                    pending=bool(item.get("pending")),
                 )
 
     def _on_ipc_event(self, evt: dict[str, Any]) -> None:
@@ -581,11 +743,15 @@ class TranscriptWindow(Adw.ApplicationWindow):
         if ev == "status":
             self._apply_status(data)
         elif ev == "config_updated":
-            if "space_to_send" in data:
-                self._space_to_send = bool(data.get("space_to_send", False))
+            if "listen_mode" in data or "space_to_send" in data:
+                self._listen_mode = _resolve_listen_mode(
+                    str(data.get("listen_mode") or ""),
+                    bool(data.get("space_to_send", False)),
+                )
+                self._space_to_send = self._listen_mode == "space_to_send"
                 self._syncing_controls = True
                 try:
-                    self._btn_space_mode.set_active(self._space_to_send)
+                    self._sync_listen_buttons()
                 finally:
                     self._syncing_controls = False
                 self._update_draft_banner()
@@ -606,6 +772,7 @@ class TranscriptWindow(Adw.ApplicationWindow):
                 text=str(data.get("text", "")),
                 meta=str(data.get("meta", "Input Audio")),
                 timestamp=str(data.get("timestamp", "")),
+                entry_id=str(data.get("id") or ""),
             )
         elif ev == "transcript_tool":
             self._append_entry(
@@ -613,6 +780,7 @@ class TranscriptWindow(Adw.ApplicationWindow):
                 text=str(data.get("text", "")),
                 meta=str(data.get("meta", "Tool Call")),
                 timestamp=str(data.get("timestamp", "")),
+                entry_id=str(data.get("id") or ""),
             )
         elif ev == "transcript_output":
             self._append_entry(
@@ -620,6 +788,9 @@ class TranscriptWindow(Adw.ApplicationWindow):
                 text=str(data.get("text", "")),
                 meta=str(data.get("meta", "Output Audio (TTS)")),
                 timestamp=str(data.get("timestamp", "")),
+                entry_id=str(data.get("id") or ""),
+                pending=bool(data.get("pending")),
+                replaces=str(data.get("replaces") or ""),
             )
         elif ev == "memories_updated":
             if isinstance(data.get("memories"), list):
@@ -633,19 +804,37 @@ class TranscriptWindow(Adw.ApplicationWindow):
         proc = st.get("processing_state", "idle")
         rem = st.get("sleep_remaining_sec")
         active_label = st.get("active_model_label") or st.get("active_model_id") or ""
-        space_to_send = bool(st.get("space_to_send", False))
+        self._listen_mode = _resolve_listen_mode(
+            str(st.get("listen_mode") or ""),
+            bool(st.get("space_to_send", False)),
+        )
+        space_to_send = self._listen_mode == "space_to_send"
+        ptt = self._listen_mode == "push_to_talk"
         pending_draft = str(st.get("pending_voice_draft", "")).strip()
 
         self._call_state = state
         self._processing_state = proc
         self._space_to_send = space_to_send
+        self._ptt_holding = bool(st.get("ptt_holding", False))
         self._pending_draft_text = pending_draft
 
         if state == "connected":
-            if proc != "idle":
+            if proc == "thinking":
+                extra = " · Thinking…"
+            elif proc == "speaking":
+                extra = " · Speaking"
+            elif proc != "idle":
                 extra = f" · {proc}"
+            elif self._ptt_holding or self._space_down:
+                extra = " · Push to Talk · recording"
             elif pending_draft:
                 extra = " · Draft ready (press Space)"
+            elif ptt:
+                extra = (
+                    f" · Push to Talk · sleep in {int(rem)}s"
+                    if isinstance(rem, (int, float))
+                    else " · Push to Talk"
+                )
             elif space_to_send:
                 extra = (
                     f" · Space-to-Send · sleep in {int(rem)}s"
@@ -658,10 +847,10 @@ class TranscriptWindow(Adw.ApplicationWindow):
                 extra = ""
             self._title_widget.set_subtitle(f"Connected{extra} · {active_label}")
         elif state == "sleep":
-            mode_tag = " · Space-to-Send" if space_to_send else ""
+            mode_tag = " · Push to Talk" if ptt else (" · Space-to-Send" if space_to_send else "")
             self._title_widget.set_subtitle(f'Sleep (say "Callie" or "Kaly"){mode_tag} · {active_label}')
         else:
-            mode_tag = " · Space-to-Send" if space_to_send else ""
+            mode_tag = " · Push to Talk" if ptt else (" · Space-to-Send" if space_to_send else "")
             self._title_widget.set_subtitle(f"Disconnected{mode_tag} · {active_label}")
 
         self._syncing_controls = True
@@ -673,7 +862,16 @@ class TranscriptWindow(Adw.ApplicationWindow):
             else:
                 self._btn_disconnected.set_active(True)
 
-            self._btn_space_mode.set_active(space_to_send)
+            self._sync_listen_buttons()
+
+            supported = bool(st.get("thinking_supported", False))
+            thinking_on = bool(st.get("thinking_enabled", False)) and supported
+            self._thinking_supported = supported
+            self._btn_thinking.set_sensitive(supported)
+            self._btn_thinking.set_tooltip_text(
+                "Reason before answering" if supported else "This model does not support thinking"
+            )
+            self._btn_thinking.set_active(thinking_on)
 
             models = st.get("models") or []
             active_id = st.get("active_model_id", "")
@@ -693,7 +891,28 @@ class TranscriptWindow(Adw.ApplicationWindow):
 
         self._update_draft_banner()
 
-    def _append_entry(self, role: str, text: str, meta: str = "", timestamp: str = "") -> None:
+    def _append_entry(
+        self,
+        role: str,
+        text: str,
+        meta: str = "",
+        timestamp: str = "",
+        entry_id: str = "",
+        pending: bool = False,
+        replaces: str = "",
+    ) -> None:
+        if replaces and replaces in self._entry_widgets:
+            meta_lbl, body_lbl, _card = self._entry_widgets[replaces]
+            body_lbl.set_text(text or "…")
+            meta_lbl.set_label(f"{meta} · {timestamp}" if meta and timestamp else (meta or timestamp))
+            if pending:
+                body_lbl.add_css_class("dim-label")
+            else:
+                body_lbl.remove_css_class("dim-label")
+                self._pending_card = None
+            return
+        if entry_id and entry_id in self._entry_widgets:
+            return
         if not text:
             return
         ts = timestamp or dt.datetime.now().strftime("%H:%M:%S")
@@ -749,6 +968,13 @@ class TranscriptWindow(Adw.ApplicationWindow):
         inner.append(body)
         card.append(inner)
         self._feed_box.append(card)
+        if pending:
+            body.add_css_class("dim-label")
+            self._pending_card = card
+        if entry_id:
+            self._entry_widgets[entry_id] = (meta_lbl, body, card)
+        if role == "tool" and self._pending_card is not None and card is not self._pending_card:
+            self._feed_box.reorder_child_after(self._pending_card, card)
 
         GLib.idle_add(self._scroll_to_bottom)
 

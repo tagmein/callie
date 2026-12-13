@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import inspect
 import json
 import logging
 import re
@@ -24,8 +25,20 @@ from .builtin_commands import (
 from .config import ConfigManager, detect_host_os_name
 from .decision_tree import evaluate_decision_tree, resolve_builtin_command
 from .llm_client import LLMClient, strip_thinking
+from .about import ABOUT_CALLIE_TOOL, execute_about_callie, needs_about_tool
 from .memory import MEMORY_TOOLS, MemoryStore, execute_memory_tool
 from .registry import RegistryStore, normalize_phrase
+from .story import (
+    START_STORY_TOOL,
+    STORY_MAX_ROUNDS,
+    STORY_MIN_PARTS_BEFORE_STOP,
+    STOP_STORY_TOOL,
+    is_story_continuation,
+    is_story_request,
+    story_is_aside,
+    story_reached_ending,
+    story_topic,
+)
 from .tts import _EMOJI_RE, clean_math_for_speech
 from .wake import WAKE_WORD_VARIANTS, is_wake_token
 
@@ -115,10 +128,11 @@ _DOMAIN_SIGNAL_RE = re.compile(
     r"media|music|song|track|play|pause|resume|skip|next|previous|"
     r"timer|timers|countdown|alarm|"
     r"open|launch|start|app|terminal|browser|firefox|files|calculator|editor|lock|screen|"
+    r"phone|android|"
     r"sleep|nap|disconnect|mic|microphone|listen|"
     r"pointer|pointers|trigger|triggers|shortcut|shortcuts|bind|map|link|unset|forget|unmap|"
     r"command|commands|macro|skill|custom|create|delete|remove|run|execute|"
-    r"setting|settings|config|model|models|level|tier|reflex|nimble|balanced|capable|ceiling|"
+    r"setting|settings|config|model|models|level|tier|reflex|nimble|balanced|adept|capable|ceiling|"
     r"voice|voices|speak|speech|talk|faster|slower|speed|rate|expressive|expressively|calmer|"
     r"cadence|pause|pauses|timeout|inactivity|earcon|earcons|chime|chimes|feedback|"
     r"space(?:\s*bar)?\s+to\s+send|press(?:ing)?\s+space(?:\s*bar)?|manual\s+send|auto\s+send|"
@@ -154,6 +168,7 @@ _READ_MEMORY_INTENT_RE = re.compile(
     r"(?:what|who|where|when|how)\s+(?:all\s+)?do\s+you\s+remember|"
     r"(?:can|could)\s+you\s+remember\s+(?:what|who|where|when|why|how|if|whether)|"
     r"(?:list|show|read|check|search|find|recall|tell\s+me)\b(?:\s+\w+){0,5}\s+\bmemor(?:y|ies)|"
+    r"(?:did|have)\s+you\s+(?:actually\s+|just\s+)?(?:update|change|fix|edit|save|store)\b(?:\s+\w+){0,6}\s+\bmemor(?:y|ies)|"
     r"what\s+(?:are|is)\s+(?:in\s+)?(?:my|your)\s+memor(?:y|ies)|"
     r"what\s+s\s+in\s+(?:my|your)\s+memor(?:y|ies)|"
     r"(?:do\s+you\s+have|is\s+there)\s+anything\s+in\s+(?:my|your)?\s*memor(?:y|ies)|"
@@ -173,7 +188,7 @@ _MUTATE_MEMORY_INTENT_RE = re.compile(
     r"note\s+that\b|"
     r"keep\s+in\s+mind\b|"
     r"(?:don\s*t|do\s+not)\s+forget(?:\s+that)?\b|"
-    r"(?:update|edit|modify|change|correct|pin|unpin)\b(?:\s+\w+){0,5}\s+\b(?:memor(?:y|ies)|preference|fact|note)\b|"
+    r"(?:update|edit|modify|change|correct|fix|rewrite|pin|unpin)\b(?:\s+\w+){0,6}\s+\b(?:memor(?:y|ies)|preference|fact|note)\b|"
     r"(?:pin|unpin)\s+(?:it|that|this|mem_\d+)\b|"
     r"(?:delete|remove|erase|wipe|clear|forget)\b(?:\s+\w+){0,5}\s+\b(?:memor(?:y|ies)|that|about|my|the\s+fact)\b|"
     r"forget\s+(?:that|about|my|the\s+fact)\b"
@@ -246,7 +261,12 @@ def _reply_is_deferred_memory_promise(reply: str) -> bool:
 
 
 def _reply_claims_unexecuted_memory_write(reply: str) -> bool:
-    for clause in re.split(r"(?<=[.!?])\s+|\n+|;\s+|—", reply or ""):
+    whole = reply or ""
+    if re.search(r"\bi(?:['’]?ve|\s+have)?\s+just\s+saved\b", whole, flags=re.IGNORECASE):
+        return True
+    if re.search(r"\banything\s+else\b.{0,50}\bremember\b", whole, flags=re.IGNORECASE):
+        return True
+    for clause in re.split(r"(?<=[.!?])\s+|\n+|;\s+|—", whole):
         c = clause.strip()
         if not c or c.endswith("?"):
             continue
@@ -350,13 +370,126 @@ def _extract_fallback_memory_save(
         return fact, category, pinned
     return None
 
+
+def _strip_memory_request_prefix(text: str) -> str:
+    s = re.sub(r"[.!?]+$", "", (text or "").strip()).strip()
+    s = re.sub(
+        r"^(?:(?:yes|yeah|yep|sure|okay|ok|hey|hi|hello|please|you|well|actually|so|and|um|uh)(?:,\s*|\s+))+",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip()
+    s = re.sub(
+        r"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+|also\s+)?|i\s+want\s+you\s+to\s+|please\s+)",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    ).strip()
+    return s
+
+
+_MEMORY_REVISION_RE = re.compile(
+    r"^(?:fix|update|change|correct|edit|rewrite|set)\s+"
+    r"(?:the\s+|my\s+|your\s+|that\s+)?"
+    r"(?:(?P<locator>.+?)\s+)?"
+    r"memor(?:y|ies)\s+"
+    r"(?:so\s+(?:it|they)\s+)?"
+    r"(?:to\s+)?"
+    r"(?:(?:say|read|be|state|show)\s+)?"
+    r"(?P<replacement>.+)$",
+    re.IGNORECASE,
+)
+
+_MEMORY_VERIFY_RE = re.compile(
+    r"^(?:did|have)\s+you\s+(?:actually\s+|just\s+)?(?:update|change|fix|edit|save|store)\b"
+    r".{0,40}\bmemor(?:y|ies)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_memory_revision(utterance: str) -> tuple[str, str] | None:
+    """Return (locator, replacement) for 'fix the English memory to say English Navy'."""
+    s = _strip_memory_request_prefix(utterance)
+    match = _MEMORY_REVISION_RE.match(s)
+    if not match:
+        return None
+    locator = (match.group("locator") or "").strip(" .,:;\"'")
+    locator = re.sub(
+        r"^(?:about|on|for|called|named|regarding)\s+",
+        "",
+        locator,
+        flags=re.IGNORECASE,
+    ).strip()
+    replacement = (match.group("replacement") or "").strip().strip("\"'")
+    replacement = re.sub(r"[.!?]+$", "", replacement).strip()
+    if not replacement or len(normalize_phrase(replacement)) < 2:
+        return None
+    if re.match(r"^(?:what|who|where|when|why|how)\b", normalize_phrase(replacement)):
+        return None
+    return locator, replacement
+
+
+def _revised_memory_text(content: str, locator: str, replacement: str) -> str:
+    """Fold a short phrase into the stored sentence, or replace the whole fact."""
+    content = str(content or "")
+    locator = locator.strip()
+    replacement = re.sub(r"[.!?]+$", "", replacement.strip().strip("\"'")).strip()
+    if not replacement:
+        return content
+    loc_norm = normalize_phrase(locator)
+    repl_norm = normalize_phrase(replacement)
+    content_norm = normalize_phrase(content)
+    if content_norm and (repl_norm == content_norm or repl_norm.startswith(content_norm + " ")):
+        return replacement[0].upper() + replacement[1:] if replacement[:1].islower() else replacement
+    if loc_norm and re.search(rf"\bthe\s+{re.escape(locator)}\b", content, flags=re.IGNORECASE):
+        if repl_norm.startswith("the "):
+            replacement = re.sub(r"^the\s+", "", replacement, count=1, flags=re.IGNORECASE)
+            repl_norm = normalize_phrase(replacement)
+    if loc_norm and re.search(rf"\b{re.escape(loc_norm)}\b", content_norm):
+        short = len(repl_norm.split()) <= len(loc_norm.split()) + 4
+        extends = bool(loc_norm) and (
+            repl_norm == loc_norm
+            or repl_norm.startswith(loc_norm + " ")
+            or f" {loc_norm} " in f" {repl_norm} "
+            or repl_norm.endswith(" " + loc_norm)
+        )
+        if short and extends:
+            pattern = re.compile(rf"\b{re.escape(locator)}\b", flags=re.IGNORECASE)
+            if pattern.search(content):
+                return pattern.sub(replacement, content, count=1)
+    if len(repl_norm.split()) >= 4:
+        return replacement[0].upper() + replacement[1:] if replacement[:1].islower() else replacement
+    if loc_norm:
+        pattern = re.compile(rf"\b{re.escape(locator)}\b", flags=re.IGNORECASE)
+        if pattern.search(content):
+            return pattern.sub(replacement, content, count=1)
+    return replacement[0].upper() + replacement[1:] if replacement[:1].islower() else replacement
+
+
+def _memory_extended_by(store: MemoryStore, utterance: str) -> dict[str, Any] | None:
+    """A stored fact that this utterance lengthens, such as English -> English Navy."""
+    fact_norm = normalize_phrase(re.sub(r"[.!?]+$", "", (utterance or "").strip()))
+    if len(fact_norm) < 8 or re.match(r"^(?:what|who|where|when|why|how|did|do|can|could)\b", fact_norm):
+        return None
+    best: dict[str, Any] | None = None
+    best_len = 0
+    for mem in store.list_memories(limit=50, record_access=False):
+        content_norm = normalize_phrase(str(mem.get("content") or ""))
+        if len(content_norm) < 8 or len(fact_norm) <= len(content_norm):
+            continue
+        if fact_norm.startswith(content_norm) and len(content_norm) > best_len:
+            best = mem
+            best_len = len(content_norm)
+    return best
+
+
 _ALLOWED_SETTING_KEYS = frozenset({
     "active_model_id", "model", "model_hint",
     "tts_voice_id", "voice", "voice_id",
     "tts_speed", "tts_rate", "tts_volume",
     "tts_noise_scale", "tts_noise_w", "tts_sentence_silence",
-    "sleep_timeout_sec", "direct_pointers_in_sleep", "space_to_send", "earcons_enabled",
-    "open_ui",
+    "sleep_timeout_sec", "voice_submit_delay_ms", "direct_pointers_in_sleep", "listen_mode", "space_to_send", "earcons_enabled",
+    "thinking_enabled", "open_ui",
 })
 
 _GREETING_CHECKIN_PHRASES = frozenset({
@@ -463,6 +596,12 @@ class HybridRouter:
         if self.cmd_ctx.memories is None:
             self.cmd_ctx.memories = self.memories
         self.history: deque[dict[str, Any]] = deque(maxlen=32)
+        self.story_active = False
+        self._story_session: dict[str, Any] | None = None
+        self.on_story_event = None
+        self.story_should_stop = None
+        self.on_generation_pending = None
+        self._generation_announced = False
         # Wire prompt_skill runner back to Tier 2 LLM
         self.cmd_ctx.llm_runner = self._run_prompt_skill
 
@@ -475,14 +614,17 @@ class HybridRouter:
         return users[-limit:]
 
     @staticmethod
-    def _format_memory_line(mem: dict[str, Any]) -> str:
+    def _format_memory_line(mem: dict[str, Any], limit: int | None = None) -> str:
         meta = [str(mem.get("category") or "general")]
         if mem.get("pinned"):
             meta.append("pinned")
         tags = mem.get("tags") or []
         if tags:
             meta.append("tags: " + ", ".join(tags))
-        return f"[{mem['id']}] ({', '.join(meta)}) {mem['content']}"
+        content = str(mem.get("content") or "")
+        if limit is not None and len(content) > limit:
+            content = content[:limit].rstrip() + "…"
+        return f"[{mem['id']}] ({', '.join(meta)}) {content}"
 
     def _build_memory_context(self, utterance: str = "") -> str:
         total_memories = self.memories.count()
@@ -491,7 +633,12 @@ class HybridRouter:
 
         active = self.config.get_active_model()
         mname = str(active.get("model_name", "")).lower()
-        budget = 10 if ("0.6b" in mname or active.get("level") == 1) else 20
+        if self._uses_compact_voice_prompt():
+            budget = 4
+        elif "0.6b" in mname or active.get("level") == 1:
+            budget = 10
+        else:
+            budget = 20
 
         selected: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
@@ -528,7 +675,8 @@ class HybridRouter:
         if len(selected) < budget:
             _add_items(self.memories.list_memories(limit=budget, record_access=False))
 
-        entries = "; ".join(self._format_memory_line(m) for m in selected)
+        line_limit = 140 if self._uses_compact_voice_prompt() else None
+        entries = "; ".join(self._format_memory_line(m, limit=line_limit) for m in selected)
         if len(selected) == total_memories:
             noun = "memory" if total_memories == 1 else "memories"
             return f"MEMORY STORE STATUS: Showing ALL {total_memories} saved {noun}: {entries}."
@@ -538,7 +686,17 @@ class HybridRouter:
             "Call search_memories or list_memories if a personal question is not covered above."
         )
 
+    def _uses_compact_voice_prompt(self) -> bool:
+        """qwen3.5 re-reads the whole prompt on CPU, so voice turns stay short."""
+        active = self.config.get_active_model()
+        if bool(active.get("compact_prompt")):
+            return True
+        name = f"{active.get('model_name', '')} {active.get('id', '')}".lower()
+        return "qwen3.5" in name
+
     def _build_voice_system_prompt(self, utterance: str = "") -> str:
+        if self._uses_compact_voice_prompt():
+            return self._build_compact_voice_system_prompt(utterance)
         now = dt.datetime.now().astimezone()
         utc_now = now.astimezone(dt.timezone.utc)
         tz_name = now.strftime("%Z") or "local"
@@ -576,6 +734,28 @@ class HybridRouter:
             "Express numbers and math in plain spoken words without LaTeX or long decimals (for example, 'about 113.1' and '36 pi')."
         )
 
+    def _build_compact_voice_system_prompt(self, utterance: str = "") -> str:
+        now = dt.datetime.now().astimezone()
+        tz_name = now.strftime("%Z") or "local"
+        now_str = now.strftime(f"%A, %B %d, %Y, %I:%M %p {tz_name}").replace(" 0", " ")
+        memory_context = self._build_memory_context(utterance)
+        return (
+            "You are Callie, a warm local voice companion. "
+            "Reply in one to three short spoken sentences. No markdown, lists, code, or emojis. "
+            "Do not end with a help-desk question. "
+            f"Local time: {now_str}. Do not announce the time unless asked. "
+            "You have no internet access. "
+            "Saved memories below are facts you already know. "
+            "Only call a memory tool when the user asks you to remember, change, list, or forget something. "
+            + (
+                "When they do, call update_memory to change a stored fact or save_memory to store a new one. "
+                "Do not say it is saved until that tool returns. "
+                if _classify_memory_intent(utterance) != "none"
+                else ""
+            )
+            + f"{memory_context}"
+        )
+
     def _select_chat_history(self, utterance: str) -> list[dict[str, Any]]:
         """Keep atomic multi-turn context (preserving tool calls) and gate 0.6B history to follow-ups."""
         turns: list[list[dict[str, Any]]] = []
@@ -602,6 +782,17 @@ class HybridRouter:
             ) or re.match(r"^(?:and|what about|how about)\b", norm):
                 return turns[-1]
             return []
+
+        if self._uses_compact_voice_prompt():
+            trimmed: list[dict[str, Any]] = []
+            for turn in turns[-2:]:
+                for msg in turn:
+                    copied = copy.deepcopy(msg)
+                    content = copied.get("content")
+                    if isinstance(content, str) and len(content) > 240:
+                        copied["content"] = content[:240].rstrip() + "…"
+                    trimmed.append(copied)
+            return trimmed
 
         selected = turns[-4:]
         return [msg for turn in selected for msg in turn]
@@ -631,6 +822,8 @@ class HybridRouter:
         """Tier 0.5 fast intent gate: bypass Tier 1 JSON router for pure conversation and lookalikes."""
         norm = normalize_phrase(utterance)
         if not norm:
+            return False
+        if needs_about_tool(utterance):
             return False
         if norm in _CHAT_FAST_BYPASS_PHRASES:
             return False
@@ -680,7 +873,7 @@ class HybridRouter:
         )
         return (
             "You are Callie's intent router. Return ONLY one valid JSON object. "
-            'Default to {"action":"chat_generate"} for conversation, greetings, general knowledge, math, or anything not explicitly requesting a desktop/Callie action. '
+            'Default to {"action":"chat_generate"} for conversation, greetings, general knowledge, math, or anything not explicitly requesting a desktop, phone, or Callie action. '
             "Omit unused fields.\n"
             "Built-in commands:\n"
             "- system.get_time (): local clock time\n"
@@ -694,10 +887,15 @@ class HybridRouter:
             "- timer.cancel (): cancel active timers\n"
             "- desktop.open_app (app: terminal|files|browser|firefox|calculator|settings|editor|system monitor)\n"
             "- desktop.lock_screen (): lock desktop\n"
+            "- phone.status (): connected Android phone, battery, and screen\n"
+            "- phone.open_app (app: spoken app name; the utterance must say phone or android)\n"
+            "- phone.tap (target: a labeled control visible on the phone)\n"
+            "- phone.read_screen (): labeled controls on the phone screen\n"
+            "- phone.key (key: home|back|recents)\n"
             "- settings.get (): read current model/voice/settings\n"
             "- callie.list_voices, callie.list_commands, callie.list_pointers, callie.sleep, callie.disconnect\n"
             "Settings keys for update_setting: active_model_id, tts_voice_id, tts_speed, tts_volume, "
-            "tts_noise_scale, tts_noise_w, tts_sentence_silence, sleep_timeout_sec, direct_pointers_in_sleep, space_to_send, earcons_enabled, open_ui.\n"
+            "tts_noise_scale, tts_noise_w, tts_sentence_silence, sleep_timeout_sec, voice_submit_delay_ms, direct_pointers_in_sleep, listen_mode (live, push_to_talk, or space_to_send), space_to_send, earcons_enabled, thinking_enabled, open_ui.\n"
             f"Available models (active={cfg.get('active_model_id')}): {models_str}\n"
             f"User commands: {json.dumps(user_cmds) if user_cmds else 'none'}\n"
             f"Active pointers: {json.dumps(pointers) if pointers else 'none'}\n"
@@ -705,6 +903,8 @@ class HybridRouter:
             '- "What planet are we on?" -> {"action":"chat_generate"}\n'
             '- "What\'s up in the neighborhood?" -> {"action":"chat_generate"}\n'
             '- "Set a 90 second timer for tea" -> {"action":"execute_command","command_id":"timer.set","args":{"seconds":90,"label":"tea"}}\n'
+            '- "Open Gmail on my phone" -> {"action":"execute_command","command_id":"phone.open_app","args":{"app":"Gmail"}}\n'
+            '- "Tap Compose on my phone" -> {"action":"execute_command","command_id":"phone.tap","args":{"target":"Compose"}}\n'
             '- "Make your voice British" -> {"action":"update_setting","setting_key":"tts_voice_id","setting_value":"british"}\n'
             '- "Whenever I say red alert, lock my computer" -> {"action":"create_pointer","trigger_phrase":"red alert","instruction":"lock my computer","command_id":"desktop.lock_screen"}\n'
             '- "Create a command called morning check that reports time and status" -> {"action":"create_command","command_name":"morning check","command_kind":"composite","command_description":"Report time and status","steps":[{"command_id":"system.get_time"},{"command_id":"system.status"}]}'
@@ -714,7 +914,7 @@ class HybridRouter:
         if key not in _ALLOWED_SETTING_KEYS or val is None or val == "":
             return False
         if key in ("active_model_id", "model", "model_hint"):
-            return bool(re.search(r"\b(model|level|tier|reflex|nimble|balanced|capable|ceiling|qwen|gpt|ollama|l[1-9])\b", norm))
+            return bool(re.search(r"\b(model|level|tier|reflex|nimble|balanced|adept|capable|ceiling|qwen|gpt|ollama|l[1-9])\b", norm))
         if key in ("tts_voice_id", "voice", "voice_id"):
             return bool(re.search(r"\b(voice|accent|british|uk|us|female|male|piper|ryan|cori|amy|lessac|kristin|alba|joe|system)\b", norm))
         if key in ("tts_speed", "tts_rate"):
@@ -727,8 +927,14 @@ class HybridRouter:
             return bool(re.search(r"\b(pause|pauses|silence)\b", norm))
         if key == "sleep_timeout_sec":
             return bool(re.search(r"\b(sleep|timeout|timer|inactivity)\b", norm))
+        if key == "voice_submit_delay_ms":
+            return bool(re.search(r"\b(delay|submit|listening|voice)\b", norm))
         if key == "direct_pointers_in_sleep":
             return bool(re.search(r"\b(pointer|pointers|sleep)\b", norm))
+        if key == "thinking_enabled":
+            return bool(re.search(r"\bthinking\b", norm))
+        if key == "listen_mode":
+            return bool(re.search(r"\b(live|push|talk|space|send|listening|mode)\b", norm))
         if key == "space_to_send":
             return bool(re.search(r"\b(space|spacebar|manual|auto)\b", norm)) and bool(
                 re.search(r"\b(send|sending|mode|voice|input|draft|buffer|press|pressing|require)\b", norm)
@@ -848,6 +1054,30 @@ class HybridRouter:
                 return bool(re.search(r"\b(open|launch|start)\b", norm))
             if cid == "desktop.lock_screen":
                 return bool(re.search(r"\block\b", norm)) and bool(re.search(r"\b(screen|computer|desktop|pc|laptop|session)\b", norm))
+            if cid == "phone.status":
+                return bool(re.search(r"\b(phone|android)\b", norm)) and bool(
+                    re.search(r"\b(status|connected|battery|plugged|charging|check)\b", norm)
+                    or re.search(r"\bhow\s+s\b", norm)
+                )
+            if cid == "phone.open_app":
+                app_name = str(args.get("app", "")).strip()
+                return bool(app_name) and bool(re.search(r"\b(phone|android)\b", norm)) and bool(
+                    re.search(r"\b(open|launch|start)\b", norm)
+                )
+            if cid == "phone.tap":
+                target = str(args.get("target") or args.get("label") or "").strip()
+                return bool(target) and bool(re.search(r"\b(phone|android)\b", norm)) and bool(
+                    re.search(r"\b(tap|press|touch|click|hit)\b", norm)
+                )
+            if cid == "phone.read_screen":
+                return bool(re.search(r"\b(phone|android)\b", norm)) and bool(
+                    re.search(r"\b(screen|see|seeing|showing|display|read|describe)\b", norm)
+                    or re.search(r"\bwhat(?:\s+s|s|\s+is)\s+on\b", norm)
+                )
+            if cid == "phone.key":
+                return bool(re.search(r"\b(phone|android)\b", norm)) and bool(
+                    re.search(r"\b(home|back|recents)\b", norm)
+                )
             if cid == "settings.get":
                 if _ASSISTANT_MEMORY_RE.search(norm) and not _SYSTEM_RAM_RE.search(norm):
                     return False
@@ -875,8 +1105,391 @@ class HybridRouter:
 
         return False
 
+    def _in_memory_edit_followup(self) -> bool:
+        for msg in reversed(self.history):
+            if msg.get("role") == "assistant" and str(msg.get("content") or "").strip():
+                return "haven't saved that to your memories yet" in str(msg.get("content") or "").lower()
+        return False
+
+    def _quote_saved_memory(self, utterance: str) -> str:
+        locator = ""
+        for raw in reversed(self._recent_user_utterances(limit=4)):
+            parsed = _parse_memory_revision(raw)
+            if parsed and parsed[0]:
+                locator = parsed[0]
+                break
+        if locator:
+            hits = self.memories.search_memories(locator, limit=3, record_access=False)
+            loc_norm = normalize_phrase(locator)
+            word_hits = [
+                hit for hit in hits
+                if re.search(rf"\b{re.escape(loc_norm)}\b", normalize_phrase(str(hit.get("content") or "")))
+            ]
+            if word_hits:
+                return f"The {locator} memory says: {word_hits[0]['content']}."
+        items = self.memories.list_memories(limit=3, record_access=False)
+        if not items:
+            return "Nothing is saved in memory yet."
+        if len(items) == 1:
+            return f"The saved memory says: {items[0]['content']}."
+        latest = items[0]["content"]
+        return f"I have {self.memories.count()} memories. The latest says: {latest}."
+
+    def _direct_memory_result(
+        self,
+        t0: float,
+        name: str,
+        spoken: str,
+        *,
+        ok: bool = True,
+        memories_changed: bool = False,
+        display: str = "",
+        payload: dict[str, Any] | None = None,
+        earcon: str | None = None,
+        arguments: dict[str, Any] | None = None,
+    ) -> RouteResult:
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        tool_payload = payload if isinstance(payload, dict) else {"ok": ok}
+        return RouteResult(
+            spoken_text=spoken,
+            display_text=spoken,
+            tier="tool+llm",
+            route_label=f"Tools ({name})",
+            latency_ms=elapsed,
+            earcon=earcon,
+            memories_changed=memories_changed,
+            tool_calls=[{
+                "id": "call_direct_1",
+                "name": name,
+                "arguments": arguments or {},
+                "ok": ok,
+                "payload": tool_payload,
+                "display": display or spoken,
+                "spoken_fallback": spoken,
+            }],
+        )
+
+    def _try_direct_memory_action(self, utterance: str, t0: float) -> RouteResult | None:
+        """Apply a clear memory edit or quote the store, without asking the model to call a tool."""
+        if _MEMORY_VERIFY_RE.match(normalize_phrase(utterance).replace("  ", " ")):
+            # normalize_phrase strips punctuation; the verify pattern is written for that form.
+            spoken = self._quote_saved_memory(utterance)
+            return self._direct_memory_result(
+                t0,
+                "search_memories",
+                spoken,
+                display=spoken,
+                payload={"ok": True, "quoted": True},
+            )
+        revision = _parse_memory_revision(utterance)
+        extending = None
+        if revision is None and self._in_memory_edit_followup():
+            extending = _memory_extended_by(self.memories, utterance)
+        if revision is None and extending is None:
+            return None
+
+        if revision is not None:
+            locator, replacement = revision
+            if locator:
+                hits = self.memories.search_memories(locator, limit=5, record_access=False)
+                loc_norm = normalize_phrase(locator)
+                hits = [
+                    hit for hit in hits
+                    if re.search(rf"\b{re.escape(loc_norm)}\b", normalize_phrase(str(hit.get("content") or "")))
+                ]
+            else:
+                hits = self.memories.list_memories(limit=2, record_access=False)
+                if len(hits) != 1:
+                    hits = []
+            if not hits:
+                target = locator or "that"
+                spoken = f"I don't have a memory about {target} to update."
+                return self._direct_memory_result(
+                    t0,
+                    "update_memory",
+                    spoken,
+                    ok=False,
+                    display=spoken,
+                    payload={"ok": False, "error": "not found"},
+                    arguments={"query": locator, "content": replacement},
+                )
+            current = str(hits[0].get("content") or "")
+            new_text = _revised_memory_text(current, locator, replacement)
+            t_res = execute_memory_tool(
+                "update_memory",
+                {"memory_id": hits[0]["id"], "content": new_text},
+                self.memories,
+                utterance=utterance,
+            )
+        else:
+            assert extending is not None
+            new_text = re.sub(r"[.!?]+$", "", utterance.strip()).strip()
+            t_res = execute_memory_tool(
+                "update_memory",
+                {"memory_id": extending["id"], "content": new_text},
+                self.memories,
+                utterance=utterance,
+            )
+        if not t_res.ok:
+            spoken = t_res.spoken_fallback or "I couldn't update that memory."
+            return self._direct_memory_result(
+                t0,
+                "update_memory",
+                spoken,
+                ok=False,
+                display=t_res.display_summary or spoken,
+                payload=t_res.payload,
+            )
+        updated = (t_res.payload.get("memory") or {}).get("content") or new_text
+        spoken = f"Updated that memory. It now says: {updated}."
+        return self._direct_memory_result(
+            t0,
+            "update_memory",
+            spoken,
+            memories_changed=True,
+            earcon=t_res.earcon,
+            display=t_res.display_summary or spoken,
+            payload=t_res.payload,
+            arguments={"memory_id": (t_res.payload.get("memory") or {}).get("id"), "content": updated},
+        )
+
+    async def _emit_story(self, kind: str, text: str, meta: str) -> None:
+        callback = self.on_story_event
+        if callback is None or not text:
+            return
+        result = callback(kind, text, meta)
+        if hasattr(result, "__await__"):
+            await result
+
+    def _story_stopped(self) -> bool:
+        check = self.story_should_stop
+        try:
+            return bool(check()) if callable(check) else False
+        except Exception:
+            return False
+
+    def _story_tool_record(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        display: str,
+        *,
+        ok: bool = True,
+    ) -> dict[str, Any]:
+        return {
+            "id": f"call_{name}",
+            "name": name,
+            "arguments": arguments,
+            "ok": ok,
+            "payload": {"ok": ok, **arguments},
+            "display": display,
+            "spoken_fallback": display,
+        }
+
+    def _story_prompt(
+        self,
+        topic: str,
+        so_far: str,
+        part: int,
+        *,
+        short: bool,
+        allow_stop: bool,
+    ) -> list[dict[str, str]]:
+        clipped = so_far[-1400:] if len(so_far) > 1400 else so_far
+        if allow_stop:
+            ending = "Call stop_story when the story reaches its ending."
+            if short:
+                ending = "This is a short story, so reach an ending within a few parts and call stop_story."
+        else:
+            ending = "Keep telling the story. Do not stop yet, and do not talk about stopping."
+            if short:
+                ending = "This is a short story. Keep going, and finish a later part with the words the end."
+        system = (
+            "You are Callie, telling a spoken story. "
+            f"Topic: {topic}. "
+            "Write only the next two or three sentences. No title, no markdown, no question at the end. "
+            f"{ending} "
+            f"This is part {part} of {STORY_MAX_ROUNDS}."
+        )
+        if clipped:
+            user = f"The story so far: {clipped}\n\nWrite the next part."
+        else:
+            user = "Begin the story."
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+
+    async def _note_generation(self) -> None:
+        """Tell the UI a model reply is about to start, once per turn."""
+        if self._generation_announced:
+            return
+        self._generation_announced = True
+        callback = self.on_generation_pending
+        if callback is None:
+            return
+        active = self.config.get_active_model()
+        label = str(active.get("label") or active.get("model_name") or "model")
+        result = callback(label)
+        if inspect.isawaitable(result):
+            await result
+
+    async def _route_story(self, utterance: str, t0: float, *, continuing: bool) -> RouteResult:
+        """Prompt the model for each story part until stop_story or 20 parts."""
+        self.story_active = True
+        await self._note_generation()
+        executed: list[dict[str, Any]] = []
+        new_parts: list[str] = []
+        prior: list[str] = []
+        topic = story_topic(utterance)
+        short = bool(re.search(r"\bshort\b", utterance, flags=re.IGNORECASE)) or bool(
+            continuing and self._story_session and self._story_session.get("short")
+        )
+        last_label = ""
+        last_model = ""
+        stopped = ""
+        try:
+            if continuing and self._story_session:
+                topic = str(self._story_session.get("topic") or topic)
+                prior = [str(p) for p in self._story_session.get("parts") or [] if str(p).strip()]
+                start_args = {"topic": topic, "resumed": True}
+                start_display = f"Started the story again, about {topic}."
+                executed.append(self._story_tool_record("start_story", start_args, start_display))
+                await self._emit_story("tool", start_display, "Tool · start_story")
+            else:
+                opening_messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are Callie. The user asked for a story. "
+                            "Call start_story with the topic, and write the opening "
+                            "two or three spoken sentences in your message. "
+                            "Tell the story. Do not refuse, do not stop, and do not comment on whether to tell it."
+                        ),
+                    },
+                    {"role": "user", "content": utterance},
+                ]
+                first = await self.llm.chat(
+                    messages=opening_messages,
+                    temperature=0.7,
+                    max_tokens=180,
+                    force_no_think=True,
+                    tools=START_STORY_TOOL,
+                )
+                last_label = first.model_label
+                last_model = first.model_id
+                for tc in first.tool_calls:
+                    if tc.name == "start_story":
+                        supplied = str((tc.arguments or {}).get("topic") or "").strip()
+                        if supplied:
+                            topic = supplied
+                        display = f"Started a story about {topic}."
+                        executed.append(self._story_tool_record("start_story", {"topic": topic}, display))
+                        await self._emit_story("tool", display, "Tool · start_story")
+                if not any(t["name"] == "start_story" for t in executed):
+                    display = f"Started a story about {topic}."
+                    executed.append(self._story_tool_record("start_story", {"topic": topic}, display))
+                    await self._emit_story("tool", display, "Tool · start_story")
+                opening = _polish_spoken_reply(first.text, utterance)
+                # A stop_story on this first call is the model skipping the tale. Ignore it.
+                if opening and story_is_aside(opening):
+                    opening = ""
+                if opening and not self._story_stopped():
+                    new_parts.append(opening)
+                    await self._emit_story("part", opening, f"Story · {len(new_parts)}/{STORY_MAX_ROUNDS}")
+                if opening and story_reached_ending(opening):
+                    stopped = "stop_story"
+
+            part_index = len(new_parts)
+            empty_tries = 0
+            while not stopped and part_index < STORY_MAX_ROUNDS:
+                if self._story_stopped():
+                    stopped = "user"
+                    break
+                told = len(prior) + len(new_parts)
+                allow_stop = told >= STORY_MIN_PARTS_BEFORE_STOP
+                part_index += 1
+                so_far = " ".join([*prior, *new_parts]).strip()
+                resp = await self.llm.chat(
+                    messages=self._story_prompt(topic, so_far, part_index, short=short, allow_stop=allow_stop),
+                    temperature=0.7,
+                    max_tokens=180,
+                    force_no_think=True,
+                    tools=STOP_STORY_TOOL if allow_stop else None,
+                )
+                last_label = resp.model_label or last_label
+                last_model = resp.model_id or last_model
+                if self._story_stopped():
+                    stopped = "user"
+                    break
+                text = _polish_spoken_reply(resp.text, utterance)
+                if text and story_is_aside(text) and told < STORY_MIN_PARTS_BEFORE_STOP:
+                    text = ""
+                called_stop = allow_stop and any(tc.name == "stop_story" for tc in resp.tool_calls)
+                if text:
+                    empty_tries = 0
+                    new_parts.append(text)
+                    await self._emit_story("part", text, f"Story · {len(new_parts)}/{STORY_MAX_ROUNDS}")
+                    if called_stop or story_reached_ending(text):
+                        stopped = "stop_story"
+                        break
+                    continue
+                part_index -= 1
+                empty_tries += 1
+                if called_stop and told >= STORY_MIN_PARTS_BEFORE_STOP:
+                    stopped = "stop_story"
+                    break
+                if empty_tries >= 2:
+                    stopped = "empty"
+                    break
+            if not stopped and part_index >= STORY_MAX_ROUNDS:
+                stopped = "max_rounds"
+
+            if stopped == "user":
+                closer = "Okay, I'll stop."
+                display = "Stopped the story because you asked."
+            elif stopped == "max_rounds":
+                closer = "That's as far as this story goes."
+                display = f"Stopped the story after {STORY_MAX_ROUNDS} parts."
+            elif stopped == "empty" and not new_parts:
+                closer = "I couldn't start the story. Ask me again."
+                display = "Couldn't get the story started."
+            else:
+                closer = ""
+                display = "Stopped the story."
+            if closer and not self._story_stopped():
+                new_parts.append(closer)
+                await self._emit_story("part", closer, "Story · end")
+            elif stopped == "user":
+                new_parts.append(closer)
+                await self._emit_story("part", closer, "Story · end")
+            executed.append(self._story_tool_record("stop_story", {"reason": stopped or "stop_story"}, display))
+            await self._emit_story("tool", display, "Tool · stop_story")
+
+            self._story_session = {"topic": topic, "short": short, "parts": [*prior, *new_parts]}
+            spoken = " ".join(p for p in new_parts if p).strip() or "That's the end."
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            self._append_history(utterance, spoken, tool_calls=executed)
+            label = last_label or "story"
+            return RouteResult(
+                spoken_text=spoken,
+                display_text=spoken,
+                tier="tool+llm",
+                route_label=f"Tools (start_story, stop_story) · {label}",
+                latency_ms=elapsed,
+                model_used=last_model,
+                tool_calls=executed,
+                extra={
+                    "story_live": self.on_story_event is not None,
+                    "story_spoke": bool(new_parts),
+                },
+            )
+        finally:
+            self.story_active = False
+
     async def route(self, text: str, allow_pointer_lookup: bool = True) -> RouteResult:
         t0 = time.perf_counter()
+        self._generation_announced = False
         utterance = (text or "").strip()
         if not utterance:
             return RouteResult("", "", "tree", "empty", 0.0)
@@ -895,10 +1508,20 @@ class HybridRouter:
                 self._append_history(utterance, result.spoken_text)
             return result
 
+        direct_memory = self._try_direct_memory_action(utterance, t0)
+        if direct_memory is not None:
+            self._append_history(utterance, direct_memory.spoken_text, tool_calls=direct_memory.tool_calls)
+            return direct_memory
+
+        continuing_story = is_story_continuation(utterance) and bool(self._story_session)
+        if is_story_request(utterance) or continuing_story:
+            return await self._route_story(utterance, t0, continuing=continuing_story)
+
         # ------------------------------------------------------------------
         # Tier 0.5 & Tier 1: Intent Gate + Stateless JSON Decision Model
         # ------------------------------------------------------------------
         if self._should_consult_decision_model(utterance):
+            await self._note_generation()
             decision_messages = [
                 {"role": "system", "content": self._build_decision_system_prompt()},
                 {"role": "user", "content": utterance},
@@ -931,6 +1554,7 @@ class HybridRouter:
         # ------------------------------------------------------------------
         # Tier 2: Ordinary Generative LLM + Memory Tool Calling
         # ------------------------------------------------------------------
+        await self._note_generation()
         try:
             max_tool_rounds = 5
             g_messages: list[dict[str, Any]] = [
@@ -945,14 +1569,25 @@ class HybridRouter:
             last_resp = None
             mem_intent = _classify_memory_intent(utterance)
             mutation_nudge_sent = False
+            compact = self._uses_compact_voice_prompt()
+            voice_max_tokens = 256 if compact and mem_intent != "none" else (96 if compact else 384)
+            about_turn = needs_about_tool(utterance)
+            if about_turn and mem_intent == "none":
+                voice_tools = [ABOUT_CALLIE_TOOL]
+            elif compact and mem_intent == "none":
+                voice_tools = None
+            elif about_turn:
+                voice_tools = [ABOUT_CALLIE_TOOL, *MEMORY_TOOLS]
+            else:
+                voice_tools = MEMORY_TOOLS
 
             for _round in range(max_tool_rounds):
                 g_resp = await self.llm.chat(
                     messages=g_messages,
                     json_schema=None,
                     temperature=0.5,
-                    max_tokens=384,
-                    tools=MEMORY_TOOLS,
+                    max_tokens=voice_max_tokens,
+                    tools=voice_tools,
                 )
                 last_resp = g_resp
 
@@ -963,9 +1598,9 @@ class HybridRouter:
                             messages=g_messages,
                             json_schema=None,
                             temperature=0.5,
-                            max_tokens=384,
+                            max_tokens=voice_max_tokens,
                             force_no_think=True,
-                            tools=MEMORY_TOOLS,
+                            tools=voice_tools,
                         )
                         last_resp = g_resp
                         if not g_resp.tool_calls:
@@ -982,6 +1617,10 @@ class HybridRouter:
                             and (mem_intent == "mutate" or _reply_claims_unexecuted_memory_write(reply))
                         ):
                             mutation_nudge_sent = True
+                            if voice_tools is None:
+                                voice_tools = MEMORY_TOOLS
+                            if compact:
+                                voice_max_tokens = max(voice_max_tokens, 256)
                             g_messages.append({"role": "assistant", "content": g_resp.text or reply})
                             g_messages.append({
                                 "role": "user",
@@ -1012,7 +1651,10 @@ class HybridRouter:
                     })
                     round_changed = False
                     for tc in g_resp.tool_calls:
-                        t_res = execute_memory_tool(tc.name, tc.arguments, self.memories, utterance=utterance)
+                        if tc.name == "about_callie":
+                            t_res = execute_about_callie(tc.arguments, self.cmd_ctx, utterance=utterance)
+                        else:
+                            t_res = execute_memory_tool(tc.name, tc.arguments, self.memories, utterance=utterance)
                         memories_changed = memories_changed or t_res.memories_changed
                         round_changed = round_changed or t_res.memories_changed
                         if t_res.earcon:
@@ -1041,7 +1683,7 @@ class HybridRouter:
                     messages=g_messages,
                     json_schema=None,
                     temperature=0.4,
-                    max_tokens=300,
+                    max_tokens=160 if any(t["name"] == "about_callie" for t in executed_tools) and compact else (voice_max_tokens if compact else 300),
                     force_no_think=True,
                     tools=None,
                 )
@@ -1110,9 +1752,12 @@ class HybridRouter:
                 tool_calls=executed_tools,
             )
         except Exception as exc:
-            log.warning("Tier 2 LLM generation error: %s", exc)
+            log.warning("Tier 2 LLM generation error: %r", exc)
             elapsed = (time.perf_counter() - t0) * 1000.0
-            msg = f"Model generation failed ({exc.__class__.__name__})."
+            if exc.__class__.__name__ in {"ReadTimeout", "ConnectTimeout", "TimeoutException", "TimeoutError"}:
+                msg = "That reply took too long, so I stopped."
+            else:
+                msg = f"Model generation failed ({exc.__class__.__name__})."
             return RouteResult(msg, f"{msg}\n[{exc}]", "error", "llm_error", elapsed, earcon="error")
 
     async def _handle_tree_decision(self, dec: Any, utterance: str, t0: float) -> RouteResult:

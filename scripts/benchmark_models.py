@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pull, tune, and benchmark Callie's 5-level local Ollama model spectrum."""
+"""Pull, tune, and benchmark Callie's local Ollama model spectrum."""
 
 from __future__ import annotations
 
@@ -46,13 +46,20 @@ SPECTRUM_TIERS: list[dict[str, Any]] = [
     },
     {
         "level": 4,
+        "tier_name": "Adept",
+        "candidates": ["qwen3.5:4b"],
+        "disable_thinking": True,
+        "num_ctx": 4096,
+    },
+    {
+        "level": 5,
         "tier_name": "Capable",
         "candidates": ["qwen3:8b"],
         "disable_thinking": True,
         "num_ctx": 4096,
     },
     {
-        "level": 5,
+        "level": 6,
         "tier_name": "Max Ceiling",
         "candidates": ["qwen3:30b-instruct", "gemma3:27b"],
         "disable_thinking": False,
@@ -362,7 +369,7 @@ def main() -> int:
                     quick_verify=args.verify,
                 )
                 # Ensure large Level 5 model actually accelerates cleanly on Vulkan (>= 5 tok/s, >= 70% GPU)
-                if level == 5 and (metrics["tok_s"] < 5.0 or metrics["gpu_offload_pct"] < 70.0) and cand != tier["candidates"][-1]:
+                if level == 6 and (metrics["tok_s"] < 5.0 or metrics["gpu_offload_pct"] < 70.0) and cand != tier["candidates"][-1]:
                     print(
                         f"  ! {cand} did not achieve optimal Vulkan offload "
                         f"({metrics['tok_s']} tok/s, {metrics['gpu_offload_pct']}% GPU); trying next candidate..."
@@ -408,13 +415,13 @@ def main() -> int:
     BENCHMARKS_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"\nSaved benchmark report to {BENCHMARKS_PATH}")
 
-    # Sync benchmarked 5-tier models into config.json while preserving custom OpenAI models & user toggles
+    # Sync benchmarked spectrum models into config.json while preserving custom OpenAI models & user toggles
     current_cfg = cfg_mgr.get()
     existing_by_id = {m["id"]: m for m in current_cfg.get("models", [])}
     existing_by_level = {
         m.get("level"): m
         for m in current_cfg.get("models", [])
-        if m.get("provider_id") == "ollama" and m.get("level") in {1, 2, 3, 4, 5}
+        if m.get("provider_id") == "ollama" and m.get("level") in {1, 2, 3, 4, 5, 6}
     }
 
     updated_models: list[dict[str, Any]] = []

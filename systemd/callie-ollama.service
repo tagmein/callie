@@ -4,7 +4,10 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ollama serve
+# qwen3.5 library builds require Ollama >= 0.30. The binary is chosen in
+# Manage Models. An empty choice uses the newest installed binary that can
+# load qwen3.5, which may be /usr/local/bin/ollama rather than the distro package.
+ExecStart=@PROJECT_DIR@/scripts/ollama-serve
 Restart=on-failure
 RestartSec=3
 Environment=OLLAMA_HOST=127.0.0.1:11434

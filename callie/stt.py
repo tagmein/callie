@@ -396,8 +396,8 @@ class WhisperSTT:
             audio_stats=audio_stats,
         )
 
-    def transcribe(self, audio_f32: np.ndarray, initial_prompt: str | None = None) -> str:
-        """Transcribe 16 kHz float32 mono PCM into clean English text."""
+    def transcribe_result(self, audio_f32: np.ndarray, initial_prompt: str | None = None) -> STTResult:
+        """Transcribe and return the filtered text plus why it was kept or dropped."""
         with self._lock:
             nf = self._noise_floor
             npsd = self._noise_psd.copy() if self._noise_psd is not None else None
@@ -406,4 +406,8 @@ class WhisperSTT:
             initial_prompt=initial_prompt,
             noise_floor=nf,
             noise_psd=npsd,
-        ).text
+        )
+
+    def transcribe(self, audio_f32: np.ndarray, initial_prompt: str | None = None) -> str:
+        """Transcribe 16 kHz float32 mono PCM into clean English text."""
+        return self.transcribe_result(audio_f32, initial_prompt).text

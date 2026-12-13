@@ -51,6 +51,58 @@ def default_socket_path() -> Path:
     return default_runtime_dir() / "callie.sock"
 
 
+_THINKING_NAME_MARKERS = (
+    "qwen3",
+    "qwen2.5",
+    "gemma3",
+    "gemma4",
+    "nemotron",
+    "deepseek-r1",
+    "phi4",
+)
+_NON_THINKING_NAME_MARKERS = (
+    "smollm",
+    "llama3",
+    "phi3",
+    "functiongemma",
+)
+
+
+LISTEN_MODES = ("live", "push_to_talk", "space_to_send")
+
+
+def normalize_listen_mode(value: Any, *, space_to_send: bool = False) -> str:
+    """Map a setting value to live, push_to_talk, or space_to_send."""
+    text = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "live": "live",
+        "auto": "live",
+        "autosend": "live",
+        "auto_send": "live",
+        "push_to_talk": "push_to_talk",
+        "pushtotalk": "push_to_talk",
+        "ptt": "push_to_talk",
+        "space_to_send": "space_to_send",
+        "space": "space_to_send",
+        "spacetosend": "space_to_send",
+    }
+    if text in aliases:
+        return aliases[text]
+    return "space_to_send" if space_to_send else "live"
+
+
+def model_supports_thinking(model: dict[str, Any] | None) -> bool:
+    """Whether the model can turn reasoning on. An explicit flag wins over the name."""
+    if not model:
+        return False
+    if "supports_thinking" in model:
+        return bool(model.get("supports_thinking"))
+    name = str(model.get("model_name") or model.get("id") or "").lower()
+    if any(token in name for token in _NON_THINKING_NAME_MARKERS):
+        return False
+    return any(token in name for token in _THINKING_NAME_MARKERS)
+
+
 DEFAULT_MODELS: list[dict[str, Any]] = [
     {
         "id": "ollama:qwen3:0.6b",
@@ -63,6 +115,7 @@ DEFAULT_MODELS: list[dict[str, Any]] = [
         "benchmark_tok_s": None,
         "ttft_ms": None,
         "size_gb": 0.5,
+        "supports_thinking": True,
         "disable_thinking": True,
         "num_ctx": 4096,
     },
@@ -77,6 +130,7 @@ DEFAULT_MODELS: list[dict[str, Any]] = [
         "benchmark_tok_s": None,
         "ttft_ms": None,
         "size_gb": 1.4,
+        "supports_thinking": True,
         "disable_thinking": True,
         "num_ctx": 4096,
     },
@@ -91,20 +145,38 @@ DEFAULT_MODELS: list[dict[str, Any]] = [
         "benchmark_tok_s": None,
         "ttft_ms": None,
         "size_gb": 2.6,
+        "supports_thinking": True,
         "disable_thinking": False,
+        "num_ctx": 4096,
+    },
+    {
+        "id": "ollama:qwen3.5:4b",
+        "provider_id": "ollama",
+        "model_name": "qwen3.5:4b",
+        "label": "L4 · Adept (qwen3.5:4b)",
+        "level": 4,
+        "tier_name": "Adept",
+        "enabled_in_menu": True,
+        "benchmark_tok_s": None,
+        "ttft_ms": None,
+        "size_gb": 3.3,
+        "supports_thinking": True,
+        "disable_thinking": False,
+        "compact_prompt": True,
         "num_ctx": 4096,
     },
     {
         "id": "ollama:qwen3:8b",
         "provider_id": "ollama",
         "model_name": "qwen3:8b",
-        "label": "L4 · Capable (qwen3:8b)",
-        "level": 4,
+        "label": "L5 · Capable (qwen3:8b)",
+        "level": 5,
         "tier_name": "Capable",
         "enabled_in_menu": True,
         "benchmark_tok_s": None,
         "ttft_ms": None,
         "size_gb": 5.2,
+        "supports_thinking": True,
         "disable_thinking": True,
         "num_ctx": 4096,
     },
@@ -112,13 +184,14 @@ DEFAULT_MODELS: list[dict[str, Any]] = [
         "id": "ollama:qwen3:30b-instruct",
         "provider_id": "ollama",
         "model_name": "qwen3:30b-instruct",
-        "label": "L5 · Max Ceiling (qwen3:30b-instruct)",
-        "level": 5,
+        "label": "L6 · Max Ceiling (qwen3:30b-instruct)",
+        "level": 6,
         "tier_name": "Max Ceiling",
         "enabled_in_menu": True,
         "benchmark_tok_s": None,
         "ttft_ms": None,
         "size_gb": 18.5,
+        "supports_thinking": True,
         "disable_thinking": False,
         "num_ctx": 4096,
     },
@@ -127,6 +200,7 @@ DEFAULT_MODELS: list[dict[str, Any]] = [
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
     "active_model_id": "ollama:qwen3:4b-instruct",
+    "thinking_enabled": False,
     "providers": [
         {
             "id": "ollama",
@@ -139,6 +213,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "models": DEFAULT_MODELS,
     "sleep_timeout_sec": 30,
     "direct_pointers_in_sleep": False,
+    "ollama_binary": "",
+    "listen_mode": "live",
     "space_to_send": False,
     "earcons_enabled": True,
     "tts_voice_id": "piper:en_US-hfc_female-medium",
@@ -155,6 +231,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stt_vad_multiplier": 2.8,
     "stt_onset_ms": 100,
     "stt_silence_end_ms": 700,
+    "voice_submit_delay_ms": 0,
     "stt_highpass_hz": 85,
     "stt_noise_reduction": True,
     "stt_noise_reduction_strength": 0.70,
@@ -188,6 +265,15 @@ class ConfigManager:
                         merged["providers"] = copy.deepcopy(DEFAULT_CONFIG["providers"])
                     if not merged.get("models"):
                         merged["models"] = copy.deepcopy(DEFAULT_CONFIG["models"])
+                    if "listen_mode" not in loaded:
+                        merged["listen_mode"] = (
+                            "space_to_send" if merged.get("space_to_send") else "live"
+                        )
+                    merged["listen_mode"] = normalize_listen_mode(
+                        merged.get("listen_mode"),
+                        space_to_send=bool(merged.get("space_to_send")),
+                    )
+                    merged["space_to_send"] = merged["listen_mode"] == "space_to_send"
                     self._data = merged
                 except Exception:
                     self._data = copy.deepcopy(DEFAULT_CONFIG)
@@ -243,6 +329,8 @@ class ConfigManager:
                     value = max(40, min(400, int(round(float(value)))))
                 elif key == "stt_silence_end_ms":
                     value = max(250, min(2000, int(round(float(value)))))
+                elif key == "voice_submit_delay_ms":
+                    value = max(0, min(5000, int(round(float(value)))))
                 elif key == "stt_highpass_hz":
                     value = max(0, min(250, int(round(float(value)))))
                 elif key == "stt_noise_reduction_strength":
@@ -253,6 +341,24 @@ class ConfigManager:
                     value = round(max(0.10, min(0.95, float(value))), 2)
                 elif key == "stt_beam_size":
                     value = max(1, min(5, int(round(float(value)))))
+                elif key == "ollama_binary":
+                    value = str(value or "").strip()
+                    if value.lower() in ("", "auto"):
+                        value = ""
+                    elif not (Path(value).is_file() and os.access(value, os.X_OK)):
+                        value = str(self._data.get("ollama_binary", "") or "")
+                elif key == "listen_mode":
+                    value = normalize_listen_mode(value)
+                elif key == "thinking_enabled":
+                    value = bool(value)
+                    if value:
+                        active_id = self._data.get("active_model_id")
+                        active = next(
+                            (m for m in self._data.get("models", []) if m.get("id") == active_id),
+                            None,
+                        )
+                        if not model_supports_thinking(active):
+                            value = False
                 elif key in (
                     "direct_pointers_in_sleep",
                     "space_to_send",
@@ -263,6 +369,12 @@ class ConfigManager:
                 ):
                     value = bool(value)
                 self._data[key] = value
+
+            if "listen_mode" in patch:
+                self._data["listen_mode"] = normalize_listen_mode(self._data.get("listen_mode"))
+                self._data["space_to_send"] = self._data["listen_mode"] == "space_to_send"
+            elif "space_to_send" in patch:
+                self._data["listen_mode"] = "space_to_send" if self._data.get("space_to_send") else "live"
 
             # Ensure active_model_id remains valid if models changed
             model_ids = {m["id"] for m in self._data.get("models", [])}

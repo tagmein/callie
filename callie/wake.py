@@ -186,6 +186,25 @@ def strip_trailing_vocative_wake(text: str, extra_wake_words: list[str] | None =
     return f"{prefix}{m.group(3)}"
 
 
+def greeting_without_command(text: str, extra_wake_words: list[str] | None = None) -> str:
+    """Return the greeting when the utterance is only a hello plus the wake word.
+
+    "Hello, Callie." is a message to answer. "Callie" alone stays a bare wake.
+    """
+    match = detect_wake(text, extra_wake_words=extra_wake_words)
+    if not match.matched or match.remainder:
+        return ""
+    matches = list(re.finditer(r"\S+", (text or "").strip()))
+    if len(matches) < 2:
+        return ""
+    tok0 = _clean_token(matches[0].group(0))
+    if len(matches) >= 3 and (tok0, _clean_token(matches[1].group(0))) in _TWO_WORD_GREETING_PREFIXES:
+        return f"{matches[0].group(0)} {matches[1].group(0)}".strip(" ,.:;!?-")
+    if tok0 in _GREETING_PREFIXES:
+        return matches[0].group(0).strip(" ,.:;!?-")
+    return ""
+
+
 def detect_wake(text: str, extra_wake_words: list[str] | None = None) -> WakeMatch:
     """Detect leading wake phrase ('Callie', 'Kaly', 'Hey Callie, ...') and strip it.
 
