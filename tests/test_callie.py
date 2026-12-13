@@ -2891,8 +2891,8 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         named = await self.daemon.process_utterance("Nate", bypass_wake=True, speak=False)
         self.assertEqual(named["tier"], "profile")
         self.assertEqual(self.daemon.desk.user_name(), "Nate")
-        self.assertIn("I'll call you Nate.", named["spoken_text"])
-        self.assertIn("Nothing is on the list.", named["spoken_text"])
+        self.assertEqual(named["spoken_text"], "I'll call you Nate.")
+        self.assertNotIn("Nothing is on the list", named["spoken_text"])
 
         added = await self.daemon.process_utterance("remind me to buy milk", bypass_wake=True, speak=False)
         self.assertIn("Added for you: Buy milk.", added["spoken_text"])
@@ -2937,9 +2937,9 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.daemon.set_call_state("connected", reason="manual")
         openings = [item for item in self.daemon._transcript_history if item.get("meta") == "Opening"]
         self.assertEqual(len(openings), openings_before + 1)
-        self.assertIn("Hi Nate.", openings[-1]["text"])
-        self.assertIn("Sam: Call the school.", openings[-1]["text"])
-        self.assertNotIn("Buy milk", openings[-1]["text"])
+        self.assertEqual(openings[-1]["text"], "Hi Nate.")
+        self.assertNotIn("Sam: Call the school.", openings[-1]["text"])
+        self.assertNotIn("open task", openings[-1]["text"].lower())
 
         prompt = self.daemon.router._build_compact_voice_system_prompt("hello there")
         self.assertIn("The user's name is Nate.", prompt)

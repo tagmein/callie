@@ -323,7 +323,8 @@ def _sections() -> dict[str, str]:
             "except the 0.6B model which only keeps a follow-up. "
             "get recent N reads one earlier message, counting backward from the latest. "
             "My Profile stores the user's name. The task list stores open work for you, for Callie, or for someone else by name. "
-            "On connect she says hello. If the name is missing she asks for it before she reads the list."
+            "On connect she says hello by name and does not read the task list aloud. "
+            "The open tasks are already in the voice prompt, so asking what is on the list is answered by the decision tree."
         ),
         "memory": (
             "Long-term memory is a JSON store of facts with id, content, category, tags, pinned, and timestamps. "

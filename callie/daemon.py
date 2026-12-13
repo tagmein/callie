@@ -336,7 +336,7 @@ class CallieDaemon:
             self._name_prompt_pending = True
             return "Hi, I'm Callie. What should I call you?"
         self._name_prompt_pending = False
-        return f"Hi {name}. {self.desk.spoken_tasks()}"
+        return f"Hi {name}."
 
     async def _speak_opening(self) -> None:
         line = self._opening_line()
@@ -359,16 +359,12 @@ class CallieDaemon:
         chosen = introduced or pending
         if not chosen:
             return None
-        was_empty = not self.desk.user_name()
         try:
             stored = self.desk.set_user_name(chosen)
         except ValueError:
             return None
         self._name_prompt_pending = False
-        spoken = f"I'll call you {stored}."
-        if was_empty:
-            spoken = f"{spoken} {self.desk.spoken_tasks()}"
-        return spoken
+        return f"I'll call you {stored}."
 
     # ------------------------------------------------------------------
     # Audio / STT / TTS Callbacks
