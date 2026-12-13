@@ -23,6 +23,7 @@ ABOUT_TOPICS = (
     "memory",
     "interface",
     "runtime",
+    "tools",
 )
 
 ABOUT_CALLIE_TOOL: dict[str, Any] = {
@@ -32,7 +33,7 @@ ABOUT_CALLIE_TOOL: dict[str, Any] = {
         "description": (
             "Look up how Callie is built and her live runtime stats. "
             "Call this before answering questions about Callie's architecture, speech pipeline, "
-            "models, voice, router, memory, interface, current model, or system stats. Do not guess."
+            "models, voice, router, memory, tools, interface, current model, or system stats. Do not guess."
         ),
         "parameters": {
             "type": "object",
@@ -40,8 +41,9 @@ ABOUT_CALLIE_TOOL: dict[str, Any] = {
                 "topic": {
                     "type": "string",
                     "description": (
-                        "One of overview, pipeline, models, speech, router, memory, interface, "
-                        "runtime, or all. Pick the closest topic. runtime includes the live model and CPU."
+                        "One of overview, pipeline, models, speech, router, memory, tools, interface, "
+                        "runtime, or all. Pick the closest topic. tools lists every local tool. "
+                        "runtime includes the live model and CPU."
                     ),
                 }
             },
@@ -93,6 +95,46 @@ def tree_about_topic(text: str) -> str | None:
     return None
 
 
+_TOOL_QUESTION_EXACT = frozenset({
+    "what can you do",
+    "what can you do for me",
+    "what are you able to do",
+    "what are your capabilities",
+    "what are your abilities",
+    "what do you do",
+    "how can you help",
+    "how can you help me",
+})
+
+_TOOL_QUESTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:what|which|list|show|name|tell me)(?: about)?(?: all)?(?: of)?(?: the| your| my)? (?:external |local )?tools?\b"
+    r"|\b(?:your|my|external|local) tools?\b"
+    r"|\btools (?:do you|can you|have you|you have|you can|are available)\b"
+    r"|\b(?:do you have|have you got|can you (?:run|use|call)|are you able to (?:run|use|call)) (?:any |some |a |the )?(?:way to (?:run|use|call) )?(?:external |local )?tools?\b"
+    r"|\bway to (?:run|use|call) (?:an? |the |your )?(?:external |local )?tools?\b"
+    r"|\ball (?:of )?(?:the |your |my )?tools\b"
+    r")"
+)
+
+
+def asks_about_tools(text: str) -> bool:
+    """True when the user wants the list of tools Callie can run."""
+    from .registry import normalize_phrase
+
+    norm = normalize_phrase(text)
+    if not norm:
+        return False
+    if re.match(
+        r"^(?:use|run|call|invoke) (?:a |an |the |your |one of your )?(?:external |local )?tools? (?:to |and )\b",
+        norm,
+    ):
+        return False
+    if norm in _TOOL_QUESTION_EXACT:
+        return True
+    return bool(_TOOL_QUESTION_RE.search(norm))
+
+
 def needs_about_tool(text: str) -> bool:
     """True when a conversational turn should be allowed to call about_callie."""
     from .registry import normalize_phrase
@@ -100,6 +142,8 @@ def needs_about_tool(text: str) -> bool:
     norm = normalize_phrase(text)
     if not norm or _SETTINGS_CHANGE_RE.search(norm):
         return False
+    if asks_about_tools(text):
+        return True
     if tree_about_topic(text):
         return True
     return bool(_TOOL_HINT_RE.search(norm))
@@ -126,6 +170,9 @@ def _normalize_topic(topic: str | None, utterance: str = "") -> str:
         "routing": "router",
         "memory": "memory",
         "memories": "memory",
+        "tools": "tools",
+        "tool": "tools",
+        "capabilities": "tools",
         "interface": "interface",
         "ui": "interface",
         "runtime": "runtime",
@@ -215,7 +262,9 @@ def _runtime_block(ctx: Any) -> dict[str, Any]:
 
 
 def _sections() -> dict[str, str]:
-    return {
+    from .builtin_commands import describe_tools_spoken
+
+    sections = {
         "overview": (
             "Callie is a local-first Linux voice assistant. Version 0.1.0. She runs entirely on this machine: "
             "no cloud is required for speech recognition, language, or speech. The product name in the interface "
@@ -275,7 +324,9 @@ def _sections() -> dict[str, str]:
             "24 tokens per second before any reply tokens. Generation is roughly 7 tokens per second. "
             "Because of that, qwen3.5 uses a short voice prompt, at most four memories, and only the recent turns that fit in the context window. "
             "get recent 1 reads the latest earlier message, and a higher number reads further back. "
-            "There is no memory-tool schema unless the user is actually talking about memories, and replies stay within a 96 token cap. "
+            "On that short prompt, memory tools and run_command are attached when the turn needs them, "
+            "and replies stay within a 96 token cap. She still has the tools and uses them. "
+            "She does not say she has no way to run external tools. "
             "Thinking is a separate preference, thinking_enabled, default off. It is sent as Ollama's think field. "
             "The router JSON decision call always forces think off. Models whose names look like qwen3, gemma, "
             "nemotron, deepseek-r1, or phi4 can think; smollm, llama3, and phi3 cannot. "
@@ -311,8 +362,11 @@ def _sections() -> dict[str, str]:
             "The system prompt says she is Callie, forbids markdown, "
             "injects the local time, and includes a short memory briefing. Memory tools are offered when "
             "the utterance is about remembering, listing, or forgetting. about_callie is offered when the "
-            "utterance is about how she is built. Otherwise a compact model is called with no tools, "
-            "because the tool schema itself is hundreds of tokens and qwen3.5 re-reads every token. "
+            "utterance is about how she is built. run_command is offered when she is asked to do a local "
+            "action, and questions about her tools are answered from the full tool list. "
+            "Ordinary chat on a compact model omits the tool schema because qwen3.5 re-reads every token. "
+            "She still has the tools and uses them. She does not say she has no way to run external tools. "
+            "Web search is the thing she lacks. "
             "Up to five tool rounds are allowed. A memory write claimed in prose but not executed is not trusted. "
             "A task-list change claimed in prose is not trusted either. The task command has to run. "
             "If it did not, she says the list was not changed. "
@@ -338,6 +392,7 @@ def _sections() -> dict[str, str]:
             "Pointers can be allowed to fire in sleep. Custom commands are also registry entries and can run a "
             "shell line only after a safety check, or send a prompt through the same voice model."
         ),
+        "tools": "",
         "interface": (
             "The daemon speaks JSON lines over the Unix socket. Commands include STATUS, SUBSCRIBE, SEND_TEXT, "
             "SET_MODEL, UPDATE_CONFIG, the memory RPCs, and the voice and benchmark RPCs. "
@@ -363,6 +418,8 @@ def _sections() -> dict[str, str]:
             "the running daemon's config and stores."
         ),
     }
+    sections["tools"] = describe_tools_spoken()
+    return sections
 
 
 def _spoken_summary(topic: str, runtime: dict[str, Any]) -> str:
@@ -392,11 +449,16 @@ def _spoken_summary(topic: str, runtime: dict[str, Any]) -> str:
             f"{lead} Speech is detected with a spectral voice-activity check, transcribed by Whisper, "
             "routed by a decision tree or the language model, then spoken by Piper."
         )
+    if topic == "tools":
+        from .builtin_commands import describe_tools_spoken
+
+        return describe_tools_spoken()
     if topic == "router":
         return (
             f"{lead} Exact commands such as time, volume, and system status never call the model. "
             f"Companion mode is {runtime.get('companion_mode') or 'companion'}. "
-            "Ordinary conversation does. Questions about how I work can call the about_callie tool."
+            "I use local tools for the clock, this computer, your phone, tasks, and memories. "
+            "Ordinary conversation goes to the model. Questions about how I work can call the about_callie tool."
         )
     if topic == "memory":
         count = runtime.get("memory_count")
@@ -412,6 +474,7 @@ def _spoken_summary(topic: str, runtime: dict[str, Any]) -> str:
         )
     return (
         f"{lead} I'm a local voice assistant: PipeWire, Whisper, a decision tree plus Ollama, and Piper. "
+        "I run local tools for the clock, this computer, your phone, tasks, and memories. "
         f"CPU is about {cpu:.0f} percent right now, measured across the whole machine."
     )
 

@@ -20,7 +20,7 @@ import numpy as np
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk
 
-from callie.about import build_about_report, needs_about_tool, tree_about_topic
+from callie.about import asks_about_tools, build_about_report, needs_about_tool, tree_about_topic
 from callie.audio import (
     FRAME_SAMPLES,
     SAMPLE_RATE,
@@ -189,13 +189,14 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.cfg_mgr = ConfigManager(path=tmp_path / "config.json")
         self.reg_store = RegistryStore(path=tmp_path / "registry.json")
         self.sock_path = tmp_path / "callie.sock"
-        self.cfg_mgr.update({"earcons_enabled": False})
+        self.cfg_mgr.update({"earcons_enabled": False, "web_enabled": False})
         self.daemon = CallieDaemon(
             config=self.cfg_mgr,
             registry=self.reg_store,
             socket_path=self.sock_path,
             enable_audio=False,
             enable_tts=False,
+            enable_web=False,
         )
         await self.daemon.start()
 
@@ -312,6 +313,113 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("100 millisecond", runtime["hardware"]["cpu_sample"])
         self.assertIsInstance(runtime["hardware"]["cpu_percent_system"], float)
         self.assertIn("whole machine", report["spoken"])
+
+    async def test_tool_questions_name_every_tool_and_local_actions_run(self) -> None:
+        self.assertFalse(asks_about_tools("Do you have an about Callie tool?"))
+        self.assertEqual(tree_about_topic("Do you have an about Callie tool?"), "overview")
+        for phrase in (
+            "what tools do you have",
+            "what can you do",
+            "do you have a way to run external tools",
+            "tell me about all the tools you have access to",
+            "can you run external tools",
+        ):
+            hit = resolve_builtin_command(phrase)
+            self.assertIsNotNone(hit, phrase)
+            self.assertEqual(hit[0], "callie.list_tools", phrase)
+
+        timed = resolve_builtin_command("can you use your tools to tell me the time")
+        assert timed is not None
+        self.assertEqual(timed[0], "system.get_time")
+        phone = resolve_builtin_command("use your tools to see if my phone is connected")
+        assert phone is not None
+        self.assertEqual(phone[0], "phone.status")
+
+        await self.daemon.set_call_state("connected")
+        listed = await self.daemon.process_utterance(
+            "what tools do you have",
+            bypass_wake=True,
+            speak=False,
+        )
+        self.assertEqual(listed["tier"], "tree")
+        spoken = listed["spoken_text"]
+        for name in (
+            "Get Current Time",
+            "Phone Status",
+            "Set Countdown Timer",
+            "Add Task",
+            "list memories",
+            "save memory",
+            "start story",
+            "stop story",
+        ):
+            self.assertIn(name, spoken)
+        self.assertNotIn("don't have", spoken.lower())
+        self.assertIn("I do have these tools", spoken)
+
+        acted = await self.daemon.process_utterance(
+            "can you use your tools to tell me the time",
+            bypass_wake=True,
+            speak=False,
+        )
+        self.assertEqual(acted["tier"], "tree")
+        self.assertIn("Tree → system.get_time", acted["route_label"])
+        self.assertNotIn("tool", acted["spoken_text"].lower())
+
+    async def test_compact_model_calls_run_command_instead_of_refusing_tools(self) -> None:
+        self.assertIsNone(resolve_builtin_command("use a tool to check the kitchen"))
+        mock_state = _MockOpenAIState()
+        mock_state.tool_responses = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "run_command", "arguments": {"command_id": "system.get_time"}}}
+                ],
+            },
+            {"content": "The clock says it is the middle of the day."},
+        ]
+        srv, base_url = _start_mock_ollama_server(mock_state)
+        try:
+            self.cfg_mgr.upsert_provider({
+                "id": "ollama",
+                "name": "Mock Ollama",
+                "kind": "ollama",
+                "base_url": base_url,
+                "api_key": "",
+            })
+            self.cfg_mgr.set_active_model("ollama:qwen3.5:4b")
+            await self.daemon.set_call_state("connected")
+            result = await self.daemon.process_utterance(
+                "use a tool to check the kitchen",
+                bypass_wake=True,
+                speak=False,
+            )
+            self.assertIn("run_command", result["route_label"])
+            self.assertEqual(result["tool_calls"][0]["command_id"], "system.get_time")
+            self.assertIn("middle of the day", result["spoken_text"])
+            offered = [call for call in mock_state.calls if call.get("tools")]
+            self.assertTrue(offered)
+            self.assertIn(
+                "run_command",
+                [tool["function"]["name"] for tool in offered[0]["tools"]],
+            )
+
+            mock_state.calls.clear()
+            mock_state.tool_responses = [
+                {"content": "I don't have a way to run external tools."},
+                {"content": "I don't have a way to run external tools."},
+            ]
+            refused = await self.daemon.process_utterance(
+                "use a tool to check the kitchen",
+                bypass_wake=True,
+                speak=False,
+            )
+            self.assertNotIn("don't have a way", refused["spoken_text"].lower())
+            self.assertIn("Get Current Time", refused["spoken_text"])
+            self.assertIn("I do have these tools", refused["spoken_text"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     # 2. Tri-state machine + auto-sleep + direct_pointers_in_sleep setting
     async def test_tristate_and_auto_sleep_and_sleep_pointer_setting(self) -> None:
@@ -2978,6 +3086,89 @@ class CallieUnitAndIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "I cannot add tasks because no one has asked me for help yet, Nate."
         ))
         self.assertFalse(reply_claims_task_change("I didn't change the list."))
+
+    def test_starting_a_task_marks_only_that_one_in_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "desk.json"
+            desk = DeskStore(path=path)
+            first = desk.add_task("Check the mail", "agent")
+            second = desk.add_task("Buy milk", "user")
+            started = desk.start_task(first["id"])
+            assert started is not None
+            self.assertTrue(started["in_progress"])
+            self.assertFalse(started["done"])
+            self.assertEqual(desk.work_utterance(started), "Work on this task: Check the mail.")
+            self.assertIn("in progress", desk.spoken_task(started))
+            self.assertFalse(desk.list_tasks()[1]["in_progress"])
+
+            reloaded = DeskStore(path=path)
+            stored = {task["id"]: task for task in reloaded.list_tasks()}
+            self.assertTrue(stored[first["id"]]["in_progress"])
+            self.assertFalse(stored[second["id"]]["in_progress"])
+            self.assertIn("Me, Callie: Check the mail, in progress.", reloaded.prompt_line())
+
+            switched = reloaded.start_task(second["id"])
+            assert switched is not None
+            stored = {task["id"]: task for task in reloaded.list_tasks()}
+            self.assertFalse(stored[first["id"]]["in_progress"])
+            self.assertTrue(stored[second["id"]]["in_progress"])
+
+            finished = reloaded.complete_task("Buy milk")
+            assert finished is not None
+            self.assertTrue(finished["done"])
+            self.assertFalse(finished["in_progress"])
+            self.assertIsNone(reloaded.start_task("task_999"))
+
+            legacy = path.with_name("legacy.json")
+            legacy.write_text(
+                json.dumps({
+                    "version": 1,
+                    "user_name": "",
+                    "next_id": 2,
+                    "tasks": [{
+                        "id": "task_1",
+                        "title": "Buy milk",
+                        "assignee": "user",
+                        "done": True,
+                        "in_progress": True,
+                        "created_at": 1,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            old = DeskStore(path=legacy)
+            loaded = old.list_tasks()[0]
+            self.assertTrue(loaded["done"])
+            self.assertFalse(loaded["in_progress"])
+
+    async def test_start_task_sends_it_to_callie(self) -> None:
+        task = self.daemon.desk.add_task("Check the mail", "agent")
+        other = self.daemon.desk.add_task("Buy milk", "user")
+        sent: list[str] = []
+
+        async def fake_process(
+            text: str,
+            source: str = "mic",
+            bypass_wake: bool = False,
+            speak: bool = True,
+            force_send: bool = False,
+        ) -> dict[str, Any]:
+            del source, bypass_wake, speak, force_send
+            sent.append(text)
+            return {"ok": True, "spoken_text": "On it."}
+
+        self.daemon.process_utterance = fake_process  # type: ignore[method-assign]
+        missing = await self.daemon._dispatch_rpc("START_TASK", {})
+        self.assertFalse(missing["ok"])
+        res = await self.daemon._dispatch_rpc("START_TASK", {"id": task["id"]})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["task"]["in_progress"])
+        self.assertEqual(sent, ["Work on this task: Check the mail."])
+        stored = {item["id"]: item for item in self.daemon.desk.list_tasks()}
+        self.assertTrue(stored[task["id"]]["in_progress"])
+        self.assertFalse(stored[other["id"]]["in_progress"])
+        unknown = await self.daemon._dispatch_rpc("START_TASK", {"id": "task_999"})
+        self.assertFalse(unknown["ok"])
 
     def test_get_recent_counts_backward_and_history_stops_at_the_context_budget(self) -> None:
         one = resolve_builtin_command("get_recent 1")

@@ -265,6 +265,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stt_beam_size": 1,
     "stt_use_initial_prompt": True,
     "initial_call_state": "disconnected",
+    # LAN page so a phone on the same network can talk and listen.
+    # Plain http is the chat. https on the same port is required for the microphone.
+    "web_enabled": True,
+    "web_host": "0.0.0.0",
+    "web_port": 8765,
 }
 
 

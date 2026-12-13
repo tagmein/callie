@@ -17,8 +17,10 @@ from rapidfuzz import fuzz
 
 from .builtin_commands import (
     BUILTIN_COMMANDS,
+    RUN_COMMAND_TOOL,
     CommandContext,
     CommandResult,
+    describe_tools_spoken,
     execute_builtin_command,
     execute_user_command,
 )
@@ -26,8 +28,8 @@ from .config import ConfigManager, detect_host_os_name, normalize_companion_mode
 from .decision_tree import evaluate_decision_tree, resolve_builtin_command
 from .desk import reply_claims_task_change
 from .llm_client import LLMClient, strip_thinking
-from .about import ABOUT_CALLIE_TOOL, execute_about_callie, needs_about_tool
-from .memory import MEMORY_TOOLS, MemoryStore, execute_memory_tool
+from .about import ABOUT_CALLIE_TOOL, asks_about_tools, execute_about_callie, needs_about_tool
+from .memory import MEMORY_TOOLS, MemoryStore, ToolExecutionResult, execute_memory_tool
 from .registry import RegistryStore, normalize_phrase
 from .story import (
     START_STORY_TOOL,
@@ -162,6 +164,48 @@ _ASSISTANT_MEMORY_RE = re.compile(
 )
 
 _MUTATING_MEMORY_TOOLS = frozenset({"save_memory", "update_memory", "delete_memory", "clear_memories"})
+
+_EXPLICIT_TOOL_USE_RE = re.compile(
+    r"\b(?:use|run|call|invoke) (?:a |an |the |your |one of your )?(?:external |local )?tools?\b"
+)
+
+_DENIES_TOOLS_RE = re.compile(
+    r"\b(?:do not|don'?t|can not|cannot|can'?t|unable to|no way to|not able to)\b.{0,60}"
+    r"\b(?:run |use |call |access )?(?:any |external |local )?tools?\b"
+    r"|"
+    r"\b(?:no|without|lack(?:ing)?|lacks) (?:access to |a way to (?:run|use|call) )?(?:any |external |local )?tools?\b"
+    r"|"
+    r"\b(?:do not|don'?t) have (?:a way to (?:run|use|call) )?(?:any |access to )?(?:external |local )?tools?\b",
+    re.IGNORECASE,
+)
+
+_TOOLS_PROMPT_LINE = (
+    "You have local tools and you use them for the clock, this computer, volume, media, timers, apps, the phone, tasks, settings, and memories. "
+    "Never say you cannot run tools or that you have no external tools. You have no web search. "
+)
+
+
+def _wants_local_command(text: str) -> bool:
+    """True when this turn should be able to call run_command."""
+    if asks_about_tools(text):
+        return False
+    norm = normalize_phrase(text)
+    if not norm:
+        return False
+    if _EXPLICIT_TOOL_USE_RE.search(norm):
+        return True
+    if (
+        _NON_LOCAL_TIME_RE.search(norm)
+        or _HISTORICAL_DATE_RE.search(norm)
+        or _MATH_VOLUME_RE.search(norm)
+        or _SLEEP_ADVICE_RE.search(norm)
+    ):
+        return False
+    return bool(_DOMAIN_SIGNAL_RE.search(norm))
+
+
+def _reply_denies_tools(reply: str) -> bool:
+    return bool(_DENIES_TOOLS_RE.search(reply or ""))
 
 _READ_MEMORY_INTENT_RE = re.compile(
     r"\b(?:"
@@ -706,8 +750,11 @@ class HybridRouter:
             "for reference only; do NOT announce the date or time in greetings unless asked about time, dates, or timezones. "
             "For calendar or world-timezone questions, compute carefully from today's date and UTC time instead of claiming you lack time-zone access. "
             "You can check local time, date, and system status, adjust audio volume and media playback, "
-            "set countdown timers, open desktop apps, lock the screen, manage voice trigger pointers and custom commands, "
-            "and switch your active model or voice. You do NOT have internet access for live weather, local news, or web searches, so never pretend to check live feeds or say 'let me double-check that'. "
+            "set countdown timers, open desktop apps, lock the screen, use the connected phone, manage the task list, "
+            "manage voice trigger pointers and custom commands, and switch your active model or voice. "
+            "Those are real tools. When one of them is needed, call run_command with its command_id. "
+            "Never say you cannot run tools or that you have no external tools. "
+            "You have no web search for live weather, local news, or the internet, so never pretend to check a live feed. "
             "You have persistent long-term memory tools: list_memories, search_memories, save_memory, update_memory, delete_memory, and clear_memories. "
             "Answer personal recall questions directly from MEMORY STORE STATUS when the answer is visible there, or call search_memories / list_memories when checking unlisted memories or when the user asks to list or verify memories. "
             "CRITICAL: Saying 'saved', 'I'll remember that', or 'let me store that now' in plain text does NOT save or modify anything. "
@@ -785,6 +832,9 @@ class HybridRouter:
             if _classify_memory_intent(utterance) != "none"
             else ""
         )
+        tools_line = _TOOLS_PROMPT_LINE
+        if _wants_local_command(utterance):
+            tools_line += "Call run_command for this request. "
         if self._companion_mode() == "helpful":
             lead = (
                 "You are Callie, a local voice companion in helpful mode. "
@@ -795,8 +845,7 @@ class HybridRouter:
                 "If you cannot tell what was asked, say so once and stop. "
                 "No help-desk closer. "
                 f"Local time: {now_str}. Mention it only if asked. "
-                "No internet. Memories below are stored facts. "
-                "Call a memory tool only to remember, change, list, or forget. "
+                "Memories below are stored facts. "
             )
         else:
             lead = (
@@ -805,11 +854,9 @@ class HybridRouter:
                 "Earlier messages are this conversation. "
                 "Do not end with a help-desk question. "
                 f"Local time: {now_str}. Do not announce the time unless asked. "
-                "You have no internet access. "
                 "Saved memories below are facts you already know. "
-                "Only call a memory tool when the user asks you to remember, change, list, or forget something. "
             )
-        return lead + memory_tool_line + memory_context + self._desk_prompt_line()
+        return lead + tools_line + memory_tool_line + memory_context + self._desk_prompt_line()
 
     def _history_turns(self) -> list[list[dict[str, Any]]]:
         """Group stored messages into turns that start with the user."""
@@ -1033,13 +1080,16 @@ class HybridRouter:
             "- phone.read_screen (): labeled controls on the phone screen\n"
             "- phone.key (key: home|back|recents)\n"
             "- settings.get (): read current model/voice/settings\n"
-            "- callie.list_voices, callie.list_commands, callie.list_pointers, callie.sleep, callie.disconnect\n"
+            "- callie.list_voices, callie.list_commands, callie.list_pointers, callie.list_tools, callie.sleep, callie.disconnect\n"
+            "callie.list_tools names every local tool. Use it when the user asks what tools she has, what she can do, or whether she can run tools.\n"
             "Settings keys for update_setting: active_model_id, tts_voice_id, tts_speed, tts_volume, "
             "tts_noise_scale, tts_noise_w, tts_sentence_silence, sleep_timeout_sec, voice_submit_delay_ms, direct_pointers_in_sleep, listen_mode (live, push_to_talk, or space_to_send), space_to_send, earcons_enabled, thinking_enabled, companion_mode (companion or helpful), open_ui.\n"
             f"Available models (active={cfg.get('active_model_id')}): {models_str}\n"
             f"User commands: {json.dumps(user_cmds) if user_cmds else 'none'}\n"
             f"Active pointers: {json.dumps(pointers) if pointers else 'none'}\n"
             "Examples:\n"
+            '- "What tools do you have?" -> {"action":"execute_command","command_id":"callie.list_tools","args":{}}\n'
+            '- "Can you run external tools?" -> {"action":"execute_command","command_id":"callie.list_tools","args":{}}\n'
             '- "What planet are we on?" -> {"action":"chat_generate"}\n'
             '- "What\'s up in the neighborhood?" -> {"action":"chat_generate"}\n'
             '- "Set a 90 second timer for tea" -> {"action":"execute_command","command_id":"timer.set","args":{"seconds":90,"label":"tea"}}\n'
@@ -1233,6 +1283,8 @@ class HybridRouter:
                 return bool(re.search(r"\b(voice|voices)\b", norm))
             if cid == "callie.list_commands":
                 return bool(re.search(r"\b(command|commands)\b", norm))
+            if cid == "callie.list_tools":
+                return asks_about_tools(utterance) or bool(re.search(r"\b(tool|tools|capabilities|abilities)\b", norm))
             if cid == "callie.list_pointers":
                 return bool(re.search(r"\b(pointer|pointers|trigger|triggers|shortcut|shortcuts)\b", norm))
             if cid == "callie.sleep":
@@ -1632,6 +1684,65 @@ class HybridRouter:
         finally:
             self.story_active = False
 
+    def _voice_tools_for(self, utterance: str, mem_intent: str, compact: bool) -> list[dict[str, Any]] | None:
+        about_turn = needs_about_tool(utterance)
+        wants_command = _wants_local_command(utterance)
+        if compact and mem_intent == "none" and not about_turn and not wants_command:
+            return None
+        tools: list[dict[str, Any]] = []
+        if about_turn:
+            tools.append(ABOUT_CALLIE_TOOL)
+        if mem_intent != "none" or not compact:
+            tools.extend(MEMORY_TOOLS)
+        if wants_command or not compact:
+            tools.append(RUN_COMMAND_TOOL)
+        return tools or None
+
+    async def _execute_run_command(
+        self,
+        arguments: dict[str, Any] | None,
+    ) -> tuple[ToolExecutionResult, CommandResult | None]:
+        from .builtin_commands import _resolve_run_command_id
+
+        args = arguments if isinstance(arguments, dict) else {}
+        command_id = _resolve_run_command_id(str(args.get("command_id") or args.get("name") or args.get("tool") or ""))
+        raw_args = args.get("args") if "args" in args else args.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                raw_args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                raw_args = {}
+        cmd_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        for key, value in args.items():
+            if key in {"command_id", "name", "tool", "args", "arguments"}:
+                continue
+            cmd_args.setdefault(key, value)
+        if command_id not in BUILTIN_COMMANDS:
+            missing = ToolExecutionResult(
+                ok=False,
+                name="run_command",
+                payload={"ok": False, "command_id": command_id, "error": "Unknown tool."},
+                display_summary="Unknown tool",
+                spoken_fallback="That isn't one of my tools. Ask me what tools I have and I'll name them.",
+            )
+            return missing, None
+        cmd_res = await execute_builtin_command(command_id, cmd_args, self.cmd_ctx)
+        label = str(BUILTIN_COMMANDS[command_id].get("name") or command_id)
+        result = ToolExecutionResult(
+            ok=cmd_res.ok,
+            name="run_command",
+            payload={
+                "ok": cmd_res.ok,
+                "command_id": command_id,
+                "spoken": cmd_res.spoken_text,
+                "display": cmd_res.display_text or cmd_res.spoken_text,
+            },
+            display_summary=label,
+            spoken_fallback=cmd_res.spoken_text,
+            earcon=cmd_res.earcon,
+        )
+        return result, cmd_res
+
     async def route(self, text: str, allow_pointer_lookup: bool = True) -> RouteResult:
         t0 = time.perf_counter()
         self._generation_announced = False
@@ -1708,6 +1819,7 @@ class HybridRouter:
                 {"role": "user", "content": utterance},
             ]
             executed_tools: list[dict[str, Any]] = []
+            command_results: list[CommandResult] = []
             memories_changed = False
             desk_changed = False
             tool_earcon: str | None = None
@@ -1715,17 +1827,10 @@ class HybridRouter:
             last_resp = None
             mem_intent = _classify_memory_intent(utterance)
             mutation_nudge_sent = False
+            tool_denial_nudge_sent = False
             compact = self._uses_compact_voice_prompt()
             voice_max_tokens = 256 if compact and mem_intent != "none" else (96 if compact else 384)
-            about_turn = needs_about_tool(utterance)
-            if about_turn and mem_intent == "none":
-                voice_tools = [ABOUT_CALLIE_TOOL]
-            elif compact and mem_intent == "none":
-                voice_tools = None
-            elif about_turn:
-                voice_tools = [ABOUT_CALLIE_TOOL, *MEMORY_TOOLS]
-            else:
-                voice_tools = MEMORY_TOOLS
+            voice_tools = self._voice_tools_for(utterance, mem_intent, compact)
 
             for _round in range(max_tool_rounds):
                 g_resp = await self.llm.chat(
@@ -1779,6 +1884,33 @@ class HybridRouter:
                             })
                             reply = ""
                             continue
+                        if (
+                            reply
+                            and _reply_denies_tools(reply)
+                            and not tool_denial_nudge_sent
+                            and _wants_local_command(utterance)
+                            and not any(t.get("name") == "run_command" and t.get("ok") for t in executed_tools)
+                        ):
+                            tool_denial_nudge_sent = True
+                            names = [
+                                str(t.get("function", {}).get("name") or "")
+                                for t in (voice_tools or [])
+                            ]
+                            if "run_command" not in names:
+                                voice_tools = [*(voice_tools or []), RUN_COMMAND_TOOL]
+                            if compact:
+                                voice_max_tokens = max(voice_max_tokens, 256)
+                            g_messages.append({"role": "assistant", "content": g_resp.text or reply})
+                            g_messages.append({
+                                "role": "user",
+                                "content": (
+                                    "[System tool check: You can run local tools. Call run_command now "
+                                    "with the command_id that does what the user asked. "
+                                    "Do not say you cannot run tools.]"
+                                ),
+                            })
+                            reply = ""
+                            continue
                         break
 
                 if g_resp.tool_calls:
@@ -1797,17 +1929,26 @@ class HybridRouter:
                     })
                     round_changed = False
                     for tc in g_resp.tool_calls:
+                        cmd_res: CommandResult | None = None
+                        command_id = ""
                         if tc.name == "about_callie":
                             t_res = execute_about_callie(tc.arguments, self.cmd_ctx, utterance=utterance)
+                        elif tc.name == "run_command":
+                            t_res, cmd_res = await self._execute_run_command(tc.arguments)
+                            command_id = str((t_res.payload or {}).get("command_id") or "")
                         else:
                             t_res = execute_memory_tool(tc.name, tc.arguments, self.memories, utterance=utterance)
                         memories_changed = memories_changed or t_res.memories_changed
                         round_changed = round_changed or t_res.memories_changed
                         if t_res.earcon:
                             tool_earcon = t_res.earcon
+                        if cmd_res is not None:
+                            command_results.append(cmd_res)
+                            desk_changed = desk_changed or cmd_res.desk_changed
                         executed_tools.append({
                             "id": tc.id,
                             "name": tc.name,
+                            "command_id": command_id,
                             "arguments": tc.arguments,
                             "ok": t_res.ok,
                             "payload": t_res.payload,
@@ -1876,6 +2017,19 @@ class HybridRouter:
                         "Please tell me what you'd like me to remember and I'll store it."
                     )
 
+            listed = [
+                t for t in executed_tools
+                if t.get("command_id") == "callie.list_tools" and t.get("ok") and t.get("spoken_fallback")
+            ]
+            if listed:
+                reply = str(listed[-1]["spoken_fallback"])
+            elif _reply_denies_tools(reply):
+                ran = [
+                    t for t in executed_tools
+                    if t.get("name") == "run_command" and t.get("ok") and t.get("spoken_fallback")
+                ]
+                reply = str(ran[-1]["spoken_fallback"]) if ran else describe_tools_spoken(self.registry)
+
             if reply_claims_task_change(reply):
                 builtin = resolve_builtin_command(utterance)
                 if builtin is not None and str(builtin[0]).startswith("tasks."):
@@ -1895,6 +2049,10 @@ class HybridRouter:
             else:
                 tier = "decision+llm"
                 route_label = f"LLM · {last_resp.model_label}"
+            state_transition = next(
+                (item.state_transition for item in reversed(command_results) if item.state_transition),
+                None,
+            )
             return RouteResult(
                 spoken_text=reply,
                 display_text=reply,
@@ -1903,6 +2061,9 @@ class HybridRouter:
                 latency_ms=elapsed,
                 model_used=last_resp.model_id,
                 earcon=tool_earcon,
+                state_transition=state_transition,
+                config_changed=any(item.config_changed for item in command_results),
+                registry_changed=any(item.registry_changed for item in command_results),
                 memories_changed=memories_changed,
                 desk_changed=desk_changed,
                 tool_calls=executed_tools,

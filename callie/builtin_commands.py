@@ -288,6 +288,13 @@ BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
         "args_schema": {},
         "examples": ["list my commands", "what commands do I have"],
     },
+    "callie.list_tools": {
+        "id": "callie.list_tools",
+        "name": "List Tools",
+        "description": "Name every local tool Callie can run, including memory and story tools.",
+        "args_schema": {},
+        "examples": ["what tools do you have", "what can you do", "can you run external tools"],
+    },
     "callie.list_pointers": {
         "id": "callie.list_pointers",
         "name": "List Voice Pointers",
@@ -343,6 +350,102 @@ BUILTIN_COMMANDS: dict[str, dict[str, Any]] = {
         "description": "Transition Callie to Disconnected (stop listening completely).",
         "args_schema": {},
         "examples": ["disconnect", "stop listening"],
+    },
+}
+
+
+def describe_tools_spoken(registry: Any = None) -> str:
+    """Spoken catalog of every tool Callie can run."""
+    from .memory import MEMORY_TOOLS
+    from .story import STORY_TOOLS
+
+    groups = (
+        ("system", "Clock and computer"),
+        ("audio", "Volume"),
+        ("media", "Media"),
+        ("timer", "Timers"),
+        ("desktop", "Desktop"),
+        ("phone", "Phone"),
+        ("settings", "Settings"),
+        ("callie", "Me"),
+        ("tasks", "Tasks"),
+    )
+    seen: set[str] = set()
+    parts: list[str] = []
+    for prefix, label in groups:
+        names = []
+        for command_id, spec in BUILTIN_COMMANDS.items():
+            if command_id.split(".", 1)[0] == prefix:
+                names.append(str(spec.get("name") or command_id))
+                seen.add(command_id)
+        if names:
+            parts.append(f"{label}: {', '.join(names)}.")
+    leftover = [
+        str(spec.get("name") or command_id)
+        for command_id, spec in BUILTIN_COMMANDS.items()
+        if command_id not in seen
+    ]
+    if leftover:
+        parts.append("Also: " + ", ".join(leftover) + ".")
+    memory_names = [str(t["function"]["name"]).replace("_", " ") for t in MEMORY_TOOLS]
+    story_names = [str(t["function"]["name"]).replace("_", " ") for t in STORY_TOOLS]
+    parts.append("Memories: " + ", ".join(memory_names) + ".")
+    parts.append("Stories: " + ", ".join(story_names) + ".")
+    if registry is not None:
+        custom = [str(cmd.get("name") or "") for cmd in registry.list_user_commands() if cmd.get("name")]
+        if custom:
+            parts.append("Custom commands: " + ", ".join(custom) + ".")
+    return (
+        "I can run these local tools, and I use them when you ask. "
+        + " ".join(parts)
+        + " I have no web search. I do have these tools."
+    )
+
+
+def _resolve_run_command_id(command_id: str) -> str:
+    cleaned = (command_id or "").strip()
+    if cleaned in BUILTIN_COMMANDS:
+        return cleaned
+    norm = cleaned.lower().replace("-", "_").replace(" ", "_")
+    if norm in BUILTIN_COMMANDS:
+        return norm
+    hits = [cid for cid in BUILTIN_COMMANDS if cid == norm or cid.endswith("." + norm)]
+    if len(hits) == 1:
+        return hits[0]
+    wanted = norm.replace("_", " ")
+    named = [
+        cid for cid, spec in BUILTIN_COMMANDS.items()
+        if str(spec.get("name") or "").lower() == wanted
+    ]
+    if len(named) == 1:
+        return named[0]
+    return cleaned
+
+
+RUN_COMMAND_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "run_command",
+        "description": (
+            "Run one of Callie's local tools. Call this for the clock, computer status, volume, "
+            "media, timers, desktop apps, the phone, settings, tasks, or any other listed command. "
+            "Do not say you cannot run tools."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command_id": {
+                    "type": "string",
+                    "enum": list(BUILTIN_COMMANDS.keys()),
+                    "description": "Tool id, such as system.get_time, phone.status, or tasks.list.",
+                },
+                "args": {
+                    "type": "object",
+                    "description": "Arguments for that tool, such as app, seconds, level, title, target, or key.",
+                },
+            },
+            "required": ["command_id"],
+        },
     },
 }
 
@@ -853,6 +956,10 @@ async def execute_builtin_command(
         names = [v["name"] for v in installed]
         cur = next((v["name"] for v in installed if v["id"] == active_id), active_id)
         spoken = f"Current voice is {cur}. Installed voices are: {', '.join(names)}."
+        return CommandResult(True, spoken, spoken)
+
+    if command_id == "callie.list_tools":
+        spoken = describe_tools_spoken(ctx.registry)
         return CommandResult(True, spoken, spoken)
 
     if command_id == "callie.list_commands":

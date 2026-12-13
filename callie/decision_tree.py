@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .about import tree_about_topic
+from .about import asks_about_tools, tree_about_topic
 from .desk import match_task_command
 from .registry import RegistryStore, normalize_phrase
 from .wake import is_wake_token, strip_trailing_vocative_wake
@@ -182,6 +182,10 @@ def _resolve_phone_command(norm: str) -> tuple[str, dict[str, Any], str] | None:
     } or re.fullmatch(
         r"how(?:\s+s|\s+is|s)\s+(?:my\s+|the\s+)?(?:phone|android)(?:\s+doing|\s+battery)?",
         norm,
+    ) or (
+        re.search(r"\b(?:phone|android)\b", norm)
+        and re.search(r"\b(?:status|connected|battery|plugged|charging|check)\b", norm)
+        and not re.search(r"\b(?:open|launch|start|tap|press|touch|click|read|describe)\b", norm)
     ):
         return "phone.status", {}, "phone:status"
 
@@ -229,6 +233,20 @@ def resolve_builtin_command(text: str) -> tuple[str, dict[str, Any], str] | None
     norm = normalize_phrase(cleaned)
     if not norm:
         return None
+
+    tool_lead = re.match(
+        r"^(?:use|run|call|invoke) (?:a |an |the |your |one of your )?(?:external |local )?tools? (?:to |and )?(?:please )?(.+)$",
+        norm,
+    )
+    if tool_lead:
+        inner = tool_lead.group(1).strip()
+        if inner and inner != norm:
+            hit = resolve_builtin_command(inner)
+            if hit is not None:
+                return hit
+
+    if asks_about_tools(cleaned) or asks_about_tools(norm):
+        return "callie.list_tools", {}, "tools:list"
 
     task_hit = match_task_command(cleaned)
     if task_hit is not None:

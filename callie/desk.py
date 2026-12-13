@@ -2,6 +2,7 @@
 
 Assignees are `user` (spoken as "you"), `agent` (spoken as "me, Callie"),
 or any other label for someone outside the conversation.
+One open task can be in progress: the one just sent to Callie.
 """
 
 from __future__ import annotations
@@ -309,11 +310,13 @@ class DeskStore:
                             assignee = str(item.get("assignee") or "user").strip()
                             if assignee not in {"user", "agent"}:
                                 assignee = _pretty_name(assignee) or "user"
+                            done = bool(item.get("done", False))
                             tasks.append({
                                 "id": tid,
                                 "title": title,
                                 "assignee": assignee,
-                                "done": bool(item.get("done", False)),
+                                "done": done,
+                                "in_progress": bool(item.get("in_progress", False)) and not done,
                                 "created_at": float(item.get("created_at") or time.time()),
                             })
                         self._data = {
@@ -368,6 +371,7 @@ class DeskStore:
                 "title": cleaned,
                 "assignee": who,
                 "done": False,
+                "in_progress": False,
                 "created_at": time.time(),
             }
             self._data["next_id"] = number + 1
@@ -408,6 +412,7 @@ class DeskStore:
             if len(hits) != 1:
                 return None
             hits[0]["done"] = True
+            hits[0]["in_progress"] = False
             self.save()
             return dict(hits[0])
 
@@ -433,14 +438,36 @@ class DeskStore:
             for task in self._data.get("tasks") or []:
                 if task.get("id") == task_id:
                     task["done"] = bool(done)
+                    if done:
+                        task["in_progress"] = False
                     self.save()
                     return dict(task)
             return None
 
+    def start_task(self, task_id: str) -> dict[str, Any] | None:
+        """Make this the only in-progress task and reopen it if it was done."""
+        with self._lock:
+            tasks = self._data.get("tasks") or []
+            chosen = next((task for task in tasks if task.get("id") == task_id), None)
+            if chosen is None:
+                return None
+            for task in tasks:
+                task["in_progress"] = task is chosen
+            chosen["done"] = False
+            self.save()
+            return dict(chosen)
+
     def spoken_task(self, task: dict[str, Any]) -> str:
         title = str(task.get("title") or "").rstrip(".")
         who = spoken_assignee(str(task.get("assignee") or "user"))
+        if task.get("in_progress") and not task.get("done"):
+            return f"{who}: {title}, in progress."
         return f"{who}: {title}."
+
+    def work_utterance(self, task: dict[str, Any]) -> str:
+        """The line sent to Callie when this task is started."""
+        title = str(task.get("title") or "").rstrip(".")
+        return f"Work on this task: {title}."
 
     def spoken_tasks(self, assignee: str | None = None) -> str:
         open_tasks = self.list_tasks(assignee=assignee, include_done=False)
@@ -470,7 +497,10 @@ class DeskStore:
     def prompt_line(self) -> str:
         """One short sentence for the voice prompt. Empty when there is nothing to add."""
         name = self.user_name()
-        open_tasks = self.list_tasks(include_done=False)[:3]
+        open_tasks = self.list_tasks(include_done=False)
+        active = [task for task in open_tasks if task.get("in_progress")]
+        resting = [task for task in open_tasks if not task.get("in_progress")]
+        open_tasks = (active + resting)[:3]
         if not name and not open_tasks:
             return "The user's name is not stored. Ask what to call them, then answer."
         bits = [f"The user's name is {name}." if name else "The user's name is not stored. Ask what to call them, then answer."]

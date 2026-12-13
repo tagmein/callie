@@ -88,6 +88,7 @@ class CallieTTSEngine:
     ) -> None:
         self.on_speech_start = on_speech_start
         self.on_speech_end = on_speech_end
+        self.on_wav: Callable[[bytes], None] | None = None
         self._lock = threading.Lock()
         self._speaking = threading.Event()
         self._stop_requested = threading.Event()
@@ -292,6 +293,12 @@ class CallieTTSEngine:
                     log.warning("Piper synthesis failed (%s); falling back to Speech Dispatcher", exc)
 
             if wav_bytes is not None and not self._stop_requested.is_set():
+                listener = self.on_wav
+                if listener is not None:
+                    try:
+                        listener(wav_bytes)
+                    except Exception:
+                        log.debug("TTS audio listener failed", exc_info=True)
                 self._play_wav_blocking(wav_bytes)
             elif not self._stop_requested.is_set():
                 self._speak_speech_dispatcher(spoken)

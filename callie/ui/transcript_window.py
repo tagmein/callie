@@ -618,6 +618,7 @@ class TranscriptWindow(Adw.ApplicationWindow):
             self._tasks_group.remove(row)
         self._task_rows.clear()
         open_tasks = [task for task in self._tasks if not task.get("done")]
+        open_tasks.sort(key=lambda task: 0 if task.get("in_progress") else 1)
         done_tasks = [task for task in self._tasks if task.get("done")]
         self._tasks_group.set_title(f"Tasks ({len(open_tasks)} open)")
         if hasattr(self, "_tasks_page"):
@@ -628,13 +629,23 @@ class TranscriptWindow(Adw.ApplicationWindow):
             self._task_rows.append(empty)
             return
         for task in [*open_tasks, *done_tasks]:
+            task_id = str(task.get("id") or "")
             who = {"user": "You", "agent": "Me, Callie"}.get(str(task.get("assignee")), str(task.get("assignee") or ""))
+            if task.get("in_progress") and not task.get("done"):
+                who = f"{who} · In progress"
             row = Adw.ActionRow(title=str(task.get("title") or ""), subtitle=who)
             check = Gtk.CheckButton(active=bool(task.get("done")))
-            check.connect("toggled", self._on_task_check, str(task.get("id") or ""))
-            delete = Gtk.Button(icon_name="user-trash-symbolic", css_classes=["flat"])
-            delete.connect("clicked", self._on_delete_task, str(task.get("id") or ""))
+            check.connect("toggled", self._on_task_check, task_id)
+            play = Gtk.Button(
+                icon_name="media-playback-start-symbolic",
+                css_classes=["flat"],
+                tooltip_text="Send to Callie",
+            )
+            play.connect("clicked", self._on_play_task, task_id)
+            delete = Gtk.Button(icon_name="user-trash-symbolic", css_classes=["flat"], tooltip_text="Delete task")
+            delete.connect("clicked", self._on_delete_task, task_id)
             row.add_prefix(check)
+            row.add_suffix(play)
             row.add_suffix(delete)
             self._tasks_group.add(row)
             self._task_rows.append(row)
@@ -644,6 +655,9 @@ class TranscriptWindow(Adw.ApplicationWindow):
             {"cmd": "UPDATE_TASK", "id": task_id, "done": bool(btn.get_active())},
             self._on_desk_reply,
         )
+
+    def _on_play_task(self, _btn: Gtk.Button, task_id: str) -> None:
+        self.ipc.call_async({"cmd": "START_TASK", "id": task_id}, self._on_desk_reply)
 
     def _on_delete_task(self, _btn: Gtk.Button, task_id: str) -> None:
         self.ipc.call_async({"cmd": "DELETE_TASK", "id": task_id}, self._on_desk_reply)

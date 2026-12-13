@@ -44,6 +44,7 @@ from .stt_benchmark import (
 from .tts import CallieTTSEngine
 from .voices import download_piper_voice, get_voice_entry, list_voices_with_status, resolve_voice_hint
 from .wake import detect_wake, greeting_without_command
+from .web import WebCompanion
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,6 +69,7 @@ class CallieDaemon:
         socket_path: Path | None = None,
         enable_audio: bool = True,
         enable_tts: bool = True,
+        enable_web: bool | None = None,
     ) -> None:
         self.config = config or ConfigManager()
         self.registry = registry or RegistryStore()
@@ -76,6 +78,8 @@ class CallieDaemon:
         self.socket_path = socket_path or default_socket_path()
         self.enable_audio = enable_audio
         self.enable_tts = enable_tts
+        self.enable_web = enable_web
+        self.web: WebCompanion | None = None
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: asyncio.AbstractServer | None = None
@@ -116,6 +120,8 @@ class CallieDaemon:
             on_speech_start=self._on_tts_start,
             on_speech_end=self._on_tts_end,
         )
+        self.tts.on_wav = self._on_playback_wav
+        self.earcons.on_wav = self._on_playback_wav
         self._sync_tts_config()
 
         self.stt = WhisperSTT(
@@ -180,6 +186,7 @@ class CallieDaemon:
         )
         os.chmod(self.socket_path, 0o600)
         log.info("Callie daemon listening on %s (initial state=%s)", self.socket_path, self.call_state)
+        await self._start_web()
 
         if self.enable_tts:
             asyncio.create_task(asyncio.to_thread(self.tts.preload), name="callie-preload-tts")
@@ -206,6 +213,10 @@ class CallieDaemon:
         await self.audio.stop()
         self.tts.stop()
         self.tts.close()
+        web = self.web
+        self.web = None
+        if web is not None:
+            await web.stop()
         for writer in list(self._subscribers):
             try:
                 writer.close()
@@ -221,6 +232,65 @@ class CallieDaemon:
                 self.socket_path.unlink()
             except OSError:
                 pass
+
+    def _web_enabled(self) -> bool:
+        if self.enable_web is not None:
+            return bool(self.enable_web)
+        return bool(self.config.get_value("web_enabled", True))
+
+    async def _start_web(self) -> None:
+        if not self._web_enabled():
+            return
+        host = str(self.config.get_value("web_host", "0.0.0.0") or "0.0.0.0")
+        try:
+            preferred = int(self.config.get_value("web_port", 8765) or 8765)
+        except (TypeError, ValueError):
+            preferred = 8765
+        preferred = max(1, min(65535, preferred))
+        candidates = [preferred]
+        for extra in (8765, 8090, 8477, 8642):
+            if extra not in candidates:
+                candidates.append(extra)
+        last_error = "no port was free"
+        cert_dir = self.registry.path.parent / "web"
+        for candidate in candidates:
+            hub = WebCompanion(self, host=host, port=candidate, cert_dir=cert_dir)
+            try:
+                await hub.start()
+            except OSError as exc:
+                last_error = str(exc)
+                log.warning("Callie web could not use port %s (%s)", candidate, exc)
+                try:
+                    await hub.stop()
+                except Exception:
+                    pass
+                continue
+            except Exception as exc:
+                log.warning("Callie web did not start: %s", exc)
+                try:
+                    await hub.stop()
+                except Exception:
+                    pass
+                return
+            if candidate != preferred:
+                log.warning("Callie web is using port %s because %s was already taken", candidate, preferred)
+            self.web = hub
+            return
+        log.warning("Callie web did not start: %s", last_error)
+
+    def _on_playback_wav(self, wav: bytes) -> None:
+        web = self.web
+        loop = self._loop
+        if web is None or loop is None or not wav:
+            return
+
+        def _kick(data: bytes = wav, hub: WebCompanion = web) -> None:
+            asyncio.create_task(hub.broadcast_wav(data))
+
+        try:
+            loop.call_soon_threadsafe(_kick)
+        except RuntimeError:
+            return
 
     # ------------------------------------------------------------------
     # Tri-State Machine & 30s Auto-Sleep Timer
@@ -683,6 +753,12 @@ class CallieDaemon:
             cleaned = (text or "").strip()
             if not cleaned:
                 return {"ok": False, "ignored": True, "reason": "empty"}
+            if source == "phone":
+                input_meta = "Phone"
+            elif source == "mic":
+                input_meta = "Input Audio"
+            else:
+                input_meta = "Text Input"
 
             # If disconnected and manually sent via SEND_TEXT, auto-connect
             if self.call_state == "disconnected" and bypass_wake:
@@ -719,7 +795,7 @@ class CallieDaemon:
                     if self._sleep_followup_open():
                         log.info("Continuing conversation after inactivity sleep: %r", cleaned)
                         await self.set_call_state("connected", reason="followup")
-                        await self._emit_input(cleaned, "Input Audio")
+                        await self._emit_input(cleaned, input_meta)
                         if should_stage:
                             return await self._stage_voice_chunk(cleaned)
                         return await self._execute_and_respond(cleaned, speak=speak, play_processing=True)
@@ -743,9 +819,42 @@ class CallieDaemon:
                 if should_stage:
                     return await self._stage_voice_chunk(cleaned)
 
-                await self._emit_input(cleaned, "Input Audio" if source == "mic" else "Text Input")
+                await self._emit_input(cleaned, input_meta)
 
             return await self._execute_and_respond(cleaned, speak=speak, play_processing=True)
+
+    async def ingest_remote_utterance(self, audio: np.ndarray) -> None:
+        """Transcribe one finished phrase from the phone and handle it like live speech."""
+        if audio is None or int(getattr(audio, "size", 0)) < int(SAMPLE_RATE * 0.25):
+            return
+        if self.call_state == "disconnected" or self._benchmark_running or self._calibrating_mic:
+            return
+        async with self._stt_lock:
+            if self.call_state == "disconnected" or self._benchmark_running or self._calibrating_mic:
+                return
+            try:
+                result = await asyncio.to_thread(
+                    self.stt.transcribe_detailed,
+                    np.ascontiguousarray(audio, dtype=np.float32),
+                    self._build_stt_prompt(),
+                )
+            except Exception as exc:
+                log.error("Phone STT failure: %s", exc)
+                return
+            text = (getattr(result, "text", "") or "").strip()
+            if not text:
+                log.info(
+                    "Dropped phone utterance (%s)",
+                    getattr(result, "rejected_reason", "") or "empty",
+                )
+                await self._broadcast("transcript_partial", {"text": ""})
+                return
+        if self.router.story_active and is_story_stop_phrase(text):
+            self._story_cancel.set()
+            await self._emit_input(text, "Stop story")
+            await self._broadcast("transcript_partial", {"text": ""})
+            return
+        await self.process_utterance(text, source="phone", bypass_wake=False, speak=self.enable_tts)
 
     async def commit_voice_draft(self, speak: bool | None = None) -> dict[str, Any]:
         should_speak = self.enable_tts if speak is None else bool(speak)
@@ -1221,6 +1330,12 @@ class CallieDaemon:
         await self._broadcast("transcript_tool", item)
 
     async def _broadcast(self, event: str, data: Any) -> None:
+        web = self.web
+        if web is not None:
+            try:
+                await web.publish(event, data)
+            except Exception:
+                log.debug("Web publish failed", exc_info=True)
         if not self._subscribers:
             return
         line = (json.dumps({"event": event, "data": data}) + "\n").encode("utf-8")
@@ -1609,6 +1724,24 @@ class CallieDaemon:
             await self._broadcast("desk_updated", self.desk.snapshot())
             await self._broadcast("status", self.get_status_snapshot())
             return {"ok": True, "task": updated, **self.desk.snapshot()}
+
+        if cmd == "START_TASK":
+            task_id = str(req.get("id") or req.get("task_id") or "").strip()
+            if not task_id:
+                return {"ok": False, "error": "id is required."}
+            task = self.desk.start_task(task_id)
+            if task is None:
+                return {"ok": False, "error": "Task not found.", **self.desk.snapshot()}
+            await self._broadcast("desk_updated", self.desk.snapshot())
+            await self._broadcast("status", self.get_status_snapshot())
+            speak = self.enable_tts if req.get("speak") is None else bool(req.get("speak"))
+            sent = await self.process_utterance(
+                self.desk.work_utterance(task),
+                source="text",
+                bypass_wake=True,
+                speak=speak,
+            )
+            return {"ok": True, "task": task, "sent": sent, **self.desk.snapshot()}
 
         if cmd == "DELETE_TASK":
             removed = self.desk.delete_task(task_id=str(req.get("id") or req.get("task_id") or "").strip())

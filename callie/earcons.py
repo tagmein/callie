@@ -66,6 +66,7 @@ class EarconPlayer:
     ) -> None:
         self.cache_dir = cache_dir or _default_earcon_dir()
         self.on_play = on_play
+        self.on_wav: Callable[[bytes], None] | None = None
         self._enabled = True
         self._lock = threading.Lock()
         self._files: dict[str, Path] = {}
@@ -105,6 +106,16 @@ class EarconPlayer:
                 self.on_play(dur)
             except Exception:
                 pass
+        if self.on_wav is not None:
+            try:
+                wav_bytes = wav_path.read_bytes()
+            except OSError:
+                wav_bytes = b""
+            if wav_bytes:
+                try:
+                    self.on_wav(wav_bytes)
+                except Exception:
+                    pass
         threading.Thread(
             target=self._play_sync,
             args=(wav_path,),
